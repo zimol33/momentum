@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f2f7fd">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Momentum – träningslogg, recept och inköpslista. All data sparas i din telefon.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Momentum">
+  <title>Momentum</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="view" aria-live="polite">
+    <p class="loading">Laddar Momentum…</p>
+  </main>
+
+  <nav id="tabbar" aria-label="Meny">
+    <a href="#/" data-tab="train">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5v11M17.5 6.5v11M3.5 9.5v5M20.5 9.5v5M6.5 12h11"/></svg>
+      <span>Träna</span>
+    </a>
+    <a href="#/historik" data-tab="history">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+      <span>Historik</span>
+    </a>
+    <a href="#/pass" data-tab="templates">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg>
+      <span>Pass</span>
+    </a>
+    <a href="#/mat" data-tab="food">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v6a2.5 2.5 0 0 0 5 0V3M8.5 9.5V21M18 21V3c-2.4 1.3-3.5 4-3.5 7.5V14H18"/></svg>
+      <span>Mat</span>
+    </a>
+    <a href="#/mer" data-tab="more">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18.5" cy="12" r="1.2"/></svg>
+      <span>Mer</span>
+    </a>
+  </nav>
+
+  <div id="restbar" hidden></div>
+  <div id="toast" role="status" hidden></div>
+  <div id="update-banner" hidden>
+    <span>En ny version av Momentum finns.</span>
+    <button class="btn btn-primary btn-sm" data-action="apply-update">Uppdatera</button>
+  </div>
+  <input type="file" id="import-file" hidden>
+
+  <script src="recept.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>

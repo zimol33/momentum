@@ -1,0 +1,20 @@
+{
+  "id": "./",
+  "name": "Momentum",
+  "short_name": "Momentum",
+  "description": "Träningslogg, recept och inköpslista. All data sparas i din telefon.",
+  "lang": "sv",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f2f7fd",
+  "theme_color": "#f2f7fd",
+  "categories": ["health", "fitness", "food"],
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
