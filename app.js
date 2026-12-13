@@ -28,7 +28,7 @@
    automatiskt och inget försvinner.
    ================================================================= */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const SCHEMA_VERSION = 3;
 const DB_NAME = 'momentum';
 const DB_VERSION = 3;
@@ -539,6 +539,7 @@ function normalizeData(data) {
     ...e,
     id: String(e.id),
     name: String(e.name ?? 'Namnlös övning').slice(0, 80),
+    ...(numOrNull(e.step) > 0 && numOrNull(e.step) <= 50 ? { step: numOrNull(e.step) } : { step: undefined }),
     archived: !!e.archived,
     createdAt: numOrNull(e.createdAt) ?? Date.now()
   }));
@@ -1164,7 +1165,7 @@ function computeRewards() {
         add(`pr:${w.id}:${e.exerciseId}:${n}`, at, heavier ? PTS.prWeight : PTS.prReps, '🏆',
           `Personbästa: ${exName(e.exerciseId)}`,
           heavier ? `${fmtNum(top)} kg (förra rekordet ${fmtNum(rec.w)} kg)` : `${topReps} reps på ${fmtNum(top)} kg`,
-          { wid: w.id, pr: true });
+          { wid: w.id, pr: true, ex: e.exerciseId });
         bump('prs', value.prs, at);
         wk.prs.push({ ex: e.exerciseId, at });
       }
@@ -1635,6 +1636,7 @@ function render() {
   currentMode = null;
   currentTemplate = null;
   currentRecipe = null;
+  charts.clear();
   document.body.classList.remove('in-workout');
   let tab = 'train';
 
@@ -1651,6 +1653,13 @@ function render() {
   } else if (p0 === 'historik') {
     tab = 'history';
     viewHistory(view);
+  } else if (p0 === 'progress' && p1) {
+    tab = 'history';
+    if (!exById(p1)) { location.replace('#/progress'); return; }
+    viewProgressExercise(view, p1, p2 === 'pass' && activeWorkout() ? '#/workout' : '#/progress');
+  } else if (p0 === 'progress') {
+    tab = 'history';
+    viewProgress(view);
   } else if (p0 === 'pass' && p1) {
     tab = 'templates';
     const t = state.templates.find((x) => x.id === p1);
@@ -1693,6 +1702,7 @@ function render() {
   }
 
   document.querySelectorAll('#tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+  if (charts.size) drawCharts(view);
   if (routeKey !== lastRouteKey) window.scrollTo(0, 0);
   lastRouteKey = routeKey;
   renderRestBar();
@@ -1783,6 +1793,7 @@ function viewTrain(el) {
   }
 
   if (templates.length) {
+    const raise = Object.fromEntries(templates.map((t) => [t.id, readyToRaise(t)]));
     html += `<h2 class="section-title">Dina pass</h2>`;
     for (const t of templates) {
       const last = finished.find((w) => w.templateId === t.id);
@@ -1797,6 +1808,7 @@ function viewTrain(el) {
           </div>
           <div class="tpl-ex">${names.length ? esc(shown) : '<span class="muted">Inga övningar än</span>'}</div>
           <div class="tpl-meta">${plural(names.length, 'övning', 'övningar')} · ${last ? 'Senast ' + esc(fmtDay(last.startedAt)) : 'Inte kört än'}</div>
+          ${raise[t.id] ? `<div class="tpl-raise">💪 Dags att höja vikten i ${plural(raise[t.id], 'övning', 'övningar')}</div>` : ''}
         </button>`;
     }
   } else if (!showOnboarding) {
@@ -1948,6 +1960,7 @@ function renderExerciseCard(w, i) {
         </div>
         <button class="icon-btn" data-action="ex-menu" data-ex="${i}" aria-label="Fler val">⋯</button>
       </div>
+      ${currentMode === 'active' ? progressionTip(w, i) : ''}
       <div class="set-row set-head"><span>Set</span><span>Förra</span><span>kg</span><span>Reps</span><span>✓</span></div>
       ${rows}
       <div class="ex-foot">
@@ -2114,7 +2127,7 @@ function tick() {
 
 function viewHistory(el) {
   const list = finishedWorkouts();
-  let html = `<header class="page-head"><h1>Historik</h1><div class="head-stat">${plural(list.length, 'pass', 'pass')} totalt</div></header>`;
+  let html = `<header class="page-head"><h1>Historik</h1><div class="head-stat">${plural(list.length, 'pass', 'pass')} totalt</div></header>${histTabs('pass')}`;
   if (!list.length) {
     html += `<div class="empty"><p>Inga loggade pass än.</p><a class="btn btn-primary" href="#/">Starta ett pass</a></div>`;
   }
@@ -2165,7 +2178,7 @@ function viewHistoryDetail(el, w) {
       </a>` : ''}
     ${entries.map((e) => `
       <section class="card">
-        <h2>${esc(exName(e.exerciseId))}</h2>
+        <div class="card-head"><h2>${esc(exName(e.exerciseId))}</h2><a class="mini-link" href="#/progress/${encodeURIComponent(e.exerciseId)}" aria-label="Progress för ${esc(exName(e.exerciseId))}">📈 Progress</a></div>
         <ol class="detail-sets">
           ${doneSets(e).map((s, j) => `<li><span class="n">${j + 1}</span><span>${esc(fmtSet(s))}</span></li>`).join('')}
         </ol>
@@ -2173,6 +2186,759 @@ function viewHistoryDetail(el, w) {
     ${w.note ? `<section class="card"><h2>Anteckning</h2><p class="note-text">${esc(w.note)}</p></section>` : ''}
     <a class="btn btn-outline btn-block" href="#/historik/${esc(w.id)}/redigera">Redigera pass</a>
     <button class="btn btn-ghost-danger btn-block" data-action="delete-workout" data-id="${esc(w.id)}">Ta bort pass</button>`;
+}
+
+/* =================================================================
+   Progress – grafer per övning, personbästan, veckovolym och viktförslag
+   (allt räknas fram ur historiken, inget extra sparas)
+   ================================================================= */
+
+let volMetric = 'sets';   // veckovolym: 'sets' eller 'kg'
+let progMetric = 'top';   // övningsgraf: 'top', 'e1rm', 'vol', 'reps', 'total'
+let progRange = 'all';    // '3m', '6m', '1y' eller 'all'
+
+const histTabs = (active) => segmented([['pass', 'Pass', '#/historik'], ['progress', 'Progress', '#/progress']], active);
+const DF_SHORT = new Intl.DateTimeFormat('sv-SE', { day: 'numeric', month: 'short' });
+const DF_MON_YR = new Intl.DateTimeFormat('sv-SE', { month: 'short', year: '2-digit' });
+const fmtShort = (ts) => DF_SHORT.format(new Date(ts)).replace('.', '');
+const roundHalf = (n) => Math.round(n * 2) / 2;
+const round2 = (n) => Math.round(n * 100) / 100;
+const signed = (n, unit = '') => (n > 0 ? '+' : n < 0 ? '−' : '±') + fmtNum(Math.abs(n)) + unit;
+
+// Uppskattat 1RM med Epleys formel (reps över 15 räknas som 15)
+function e1rm(weight, reps) {
+  const w = weight || 0;
+  const r = Math.min(reps || 0, 15);
+  if (w <= 0 || r <= 0) return 0;
+  return r === 1 ? w : w * (1 + r / 30);
+}
+
+function isoWeek(ts) {
+  const d = new Date(startOfDay(ts));
+  d.setDate(d.getDate() + 3 - ((d.getDay() + 6) % 7)); // torsdag samma vecka
+  const jan4 = new Date(d.getFullYear(), 0, 4);
+  return 1 + Math.round(((d - jan4) / DAY_MS - 3 + ((jan4.getDay() + 6) % 7)) / 7);
+}
+
+// Sammanfattning av en övning i ett pass
+function sessionSummary(w, sets) {
+  const s = { wid: w.id, at: w.startedAt, sets, top: 0, topReps: 0, e1rm: 0, bestSet: null, vol: 0, maxReps: 0, maxRepsW: 0, total: 0 };
+  for (const x of sets) {
+    const wt = x.weight || 0;
+    const r = x.reps || 0;
+    s.vol += wt * r;
+    s.total += r;
+    if (wt > s.top || (wt === s.top && r > s.topReps)) { s.top = wt; s.topReps = r; }
+    const est = e1rm(wt, r);
+    if (est > s.e1rm) { s.e1rm = est; s.bestSet = x; }
+    if (r > s.maxReps || (r === s.maxReps && wt > s.maxRepsW)) { s.maxReps = r; s.maxRepsW = wt; }
+  }
+  return s;
+}
+
+// Alla avslutade pass där övningen gjordes, äldst först
+function exerciseSessions(id, { excludeId = null } = {}) {
+  const out = [];
+  for (const w of state.workouts) {
+    if (!w.finishedAt || w.id === excludeId) continue;
+    const sets = [];
+    for (const e of w.exercises) {
+      if (e.exerciseId !== id) continue;
+      for (const s of e.sets) if (s.done) sets.push(s);
+    }
+    if (sets.length) out.push(sessionSummary(w, sets));
+  }
+  return out.sort((a, b) => a.at - b.at);
+}
+
+// Samma sak för alla övningar på en gång (en genomgång av historiken)
+function historyIndex() {
+  const map = new Map();
+  const list = state.workouts.filter((w) => w.finishedAt).sort((a, b) => a.startedAt - b.startedAt);
+  for (const w of list) {
+    const per = new Map();
+    for (const e of w.exercises) {
+      for (const s of e.sets) {
+        if (!s.done) continue;
+        if (!per.has(e.exerciseId)) per.set(e.exerciseId, []);
+        per.get(e.exerciseId).push(s);
+      }
+    }
+    for (const [id, sets] of per) {
+      if (!map.has(id)) map.set(id, []);
+      map.get(id).push(sessionSummary(w, sets));
+    }
+  }
+  return map;
+}
+
+const isBodyweight = (sessions) => sessions.every((s) => s.top === 0);
+
+function exerciseRecords(sessions) {
+  const r = { heavy: null, e1rm: null, reps: null, vol: null, total: null };
+  for (const s of sessions) {
+    if (!r.heavy || s.top > r.heavy.top || (s.top === r.heavy.top && s.topReps > r.heavy.topReps)) r.heavy = s;
+    if (s.e1rm > 0 && (!r.e1rm || s.e1rm > r.e1rm.e1rm)) r.e1rm = s;
+    if (!r.reps || s.maxReps > r.reps.maxReps || (s.maxReps === r.reps.maxReps && s.maxRepsW > r.reps.maxRepsW)) r.reps = s;
+    if (s.vol > 0 && (!r.vol || s.vol > r.vol.vol)) r.vol = s;
+    if (!r.total || s.total > r.total.total) r.total = s;
+  }
+  return r;
+}
+
+/* ---------- Viktförslag (dubbel progression) ---------- */
+
+// "8–12" → { lo: 8, hi: 12 }, "10" → { lo: 10, hi: 10 }
+function parseRepRange(str) {
+  const s = String(str || '');
+  let m = s.match(/(\d+)\s*[–—-]\s*(\d+)/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    return a <= b ? { lo: a, hi: b } : { lo: b, hi: a };
+  }
+  m = s.match(/(\d+)/);
+  return m && Number(m[1]) > 0 ? { lo: Number(m[1]), hi: Number(m[1]) } : null;
+}
+
+// Rep-mål: från passet som pågår, annars från passmallen där övningen finns
+function repTargetFor(exerciseId, target) {
+  const own = target && parseRepRange(target.reps);
+  if (own) return { sets: target.sets || null, ...own };
+  for (const t of sortedTemplates()) {
+    for (const it of t.items) {
+      if (it.exerciseId !== exerciseId && !(it.alternates || []).includes(exerciseId)) continue;
+      const r = parseRepRange(it.reps);
+      if (r) return { sets: it.sets || null, ...r };
+    }
+  }
+  return null;
+}
+
+const STEP_OPTIONS = [1, 1.25, 2, 2.5, 5, 10];
+
+// Hur mycket vikten höjs: eget val per övning, annars gissning utifrån vikten
+function weightStep(exerciseId, weight) {
+  const ex = exById(exerciseId);
+  if (ex && ex.step > 0) return ex.step;
+  const w = weight || 0;
+  const k = w / 2.5;
+  if (w > 0 && Math.abs(k - Math.round(k)) > 1e-6) return Number.isInteger(w) && w % 2 === 0 ? 2 : 1;
+  return 2.5;
+}
+
+const repText = (p) => (p.lo === p.hi ? `${p.hi}` : `${p.lo}–${p.hi}`);
+const setsText = (n) => (n === 1 ? 'setet' : `alla ${n} set`);
+
+// Höj när alla set på arbetsvikten når toppen av rep-intervallet
+function progressionFor(exerciseId, target, history) {
+  const last = history[history.length - 1];
+  const range = repTargetFor(exerciseId, target);
+  if (!last || !range) return null;
+  const top = last.top;
+  const atTop = last.sets.filter((s) => (s.weight || 0) === top);
+  const reps = atTop.map((s) => s.reps || 0);
+  const need = Math.max(1, Math.min(range.sets || reps.length, 20));
+  const hits = reps.filter((r) => r >= range.hi).length;
+  const step = weightStep(exerciseId, top);
+  const p = { top, reps, need, hits, step, next: round2(top + step), lo: range.lo, hi: range.hi };
+  if (hits >= need) return { kind: 'up', ...p };
+  // Platå: tre pass i rad på samma vikt utan fler reps
+  if (top > 0 && history.length >= 3) {
+    const last3 = history.slice(-3);
+    const avg = (s) => {
+      const r = s.sets.filter((x) => (x.weight || 0) === top).map((x) => x.reps || 0);
+      return r.reduce((a, b) => a + b, 0) / r.length;
+    };
+    if (last3.every((s) => s.top === top) && avg(last3[1]) <= avg(last3[0]) && avg(last3[2]) <= avg(last3[0])) {
+      let deload = Math.round((top * 0.9) / step) * step;
+      if (deload >= top) deload = top - step;
+      return { kind: 'plateau', ...p, deload: round2(Math.max(0, deload)) };
+    }
+  }
+  return { kind: 'build', ...p };
+}
+
+// Rad i övningskortet under passet
+function progressionTip(w, i) {
+  const entry = w.exercises[i];
+  const p = progressionFor(entry.exerciseId, entry.target, exerciseSessions(entry.exerciseId, { excludeId: w.id }));
+  if (!p) return '';
+  const heaviest = Math.max(0, ...entry.sets.map((s) => s.weight || 0));
+  if (heaviest > p.top) {
+    const undo = entry.sets.some((s) => !s.done && (s.weight || 0) === p.next)
+      ? `<button class="link-btn" data-action="undo-progression" data-ex="${i}">Ångra</button>` : '';
+    return `
+      <div class="ex-tip done"><span class="tip-ic" aria-hidden="true">✓</span>
+        <div class="grow">Ny vikt idag: <b>${fmtNum(heaviest)} kg</b>. Sikta på <span class="nw">${repText(p)} reps</span>.</div>${undo}
+      </div>`;
+  }
+  if (p.kind === 'up') {
+    const label = p.top > 0 ? `Höj till ${fmtNum(p.next)} kg` : `Lägg på ${fmtNum(p.next)} kg`;
+    return `
+      <div class="ex-tip up"><span class="tip-ic" aria-hidden="true">💪</span>
+        <div class="grow"><b>Dags att höja!</b> Du klarade ${p.hi} reps i ${setsText(p.need)} förra gången.</div>
+        <button class="btn btn-primary btn-sm" data-action="apply-progression" data-ex="${i}" data-w="${p.next}" data-r="${p.lo}">${label}</button>
+      </div>`;
+  }
+  if (p.kind === 'plateau') {
+    return `
+      <div class="ex-tip"><span class="tip-ic" aria-hidden="true">💡</span>
+        <div class="grow">Samma resultat 3 pass i rad. Tips: sänk till ${fmtNum(p.deload)} kg och bygg upp igen.</div>
+      </div>`;
+  }
+  const goal = p.top > 0 ? `Höj till ${fmtNum(p.next)} kg` : `Lägg på vikt`;
+  return `
+    <div class="ex-tip"><span class="tip-ic" aria-hidden="true">🎯</span>
+      <div class="grow">${goal} när du klarar ${p.hi} reps i ${setsText(p.need)}. Förra: ${p.reps.join(' · ')}</div>
+    </div>`;
+}
+
+// Antal övningar i ett pass som är redo för högre vikt
+function readyToRaise(t) {
+  let n = 0;
+  for (const it of t.items) {
+    const pick = pickRotation(it);
+    if (!exById(pick.id)) continue;
+    const p = progressionFor(pick.id, { sets: it.sets, reps: it.reps }, exerciseSessions(pick.id));
+    if (p && p.kind === 'up') n++;
+  }
+  return n;
+}
+
+async function stepSheet(exerciseId) {
+  const ex = exById(exerciseId);
+  if (!ex) return false;
+  const opts = STEP_OPTIONS.map((v) => ({ label: `${fmtNum(v)} kg${ex.step === v ? '  ✓' : ''}`, value: String(v) }));
+  opts.push({ label: `Automatiskt${ex.step ? '' : '  ✓'}`, value: 'auto' });
+  const v = await actionSheet(`Viktsteg för ${ex.name}`, opts);
+  if (!v) return false;
+  if (v === 'auto') delete ex.step;
+  else ex.step = Number(v);
+  putRec('exercises', ex);
+  toast(v === 'auto' ? 'Viktsteget väljs automatiskt' : `Viktsteg: ${fmtNum(ex.step)} kg`);
+  return true;
+}
+
+/* ---------- Grafer (inline SVG, ritas efter att vyn lagts in) ---------- */
+
+const charts = new Map();
+let chartSeq = 0;
+
+function chartBox(spec) {
+  const id = 'c' + (++chartSeq);
+  charts.set(id, spec);
+  return `<div class="chart" data-chart="${id}" tabindex="0" aria-label="${esc(spec.aria)}"><div class="chart-tip" role="status" aria-live="polite" hidden></div></div>`;
+}
+
+function niceScale(min, max, zero = false) {
+  if (zero) min = Math.min(0, min);
+  if (min === max) {
+    const d = Math.abs(max) * 0.1 || 1;
+    min = zero ? 0 : min - d;
+    max += d;
+  }
+  const raw = (max - min) / 3;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / mag;
+  const step = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * mag;
+  let lo = Math.floor(min / step + 1e-9) * step;
+  if (lo < 0 && min >= 0) lo = 0;
+  const hi = Math.max(lo + step, Math.ceil(max / step - 1e-9) * step);
+  const ticks = [];
+  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(round2(v));
+  return { lo, hi, ticks };
+}
+
+const fmtTick = (v) => (v >= 10000 ? fmtNum(round2(v / 1000)) + 'k' : fmtNum(v));
+const textW = (s, px = 11) => String(s).length * px * 0.62;
+
+function lineChartSvg(spec, W) {
+  const pts = spec.points;
+  const H = 200;
+  const ys = pts.map((p) => p.y);
+  const sc = niceScale(Math.min(...ys), Math.max(...ys), spec.zero);
+  const tickText = sc.ticks.map(fmtTick);
+  const last = pts[pts.length - 1];
+  const endText = spec.fmt(last.y);
+  const x0 = Math.ceil(Math.max(...tickText.map((t) => textW(t)))) + 8;
+  const x1 = W - Math.ceil(textW(endText, 12)) - 14;
+  const y0 = H - 26;
+  const y1 = 12;
+  const tMin = pts[0].x;
+  const tMax = last.x;
+  const sx = (t) => (tMax === tMin ? (x0 + x1) / 2 : x0 + ((t - tMin) / (tMax - tMin)) * (x1 - x0));
+  const sy = (v) => y0 - ((v - sc.lo) / (sc.hi - sc.lo)) * (y0 - y1);
+  const xs = pts.map((p) => round2(sx(p.x)));
+  const yy = pts.map((p) => round2(sy(p.y)));
+
+  let g = '';
+  sc.ticks.forEach((v, k) => {
+    const y = Math.round(sy(v)) + 0.5;
+    g += `<line class="grid" x1="${x0}" x2="${x1 + 6}" y1="${y}" y2="${y}"/>`;
+    g += `<text class="axis" x="${x0 - 6}" y="${y + 4}" text-anchor="end">${esc(tickText[k])}</text>`;
+  });
+  // Datum längs x-axeln: första, sista och ev. ett i mitten
+  const spanDays = (tMax - tMin) / DAY_MS;
+  const xf = (t) => (spanDays > 300 ? DF_MON_YR.format(new Date(t)).replace('.', '') : fmtShort(t));
+  if (pts.length === 1) {
+    g += `<text class="axis" x="${xs[0]}" y="${H - 6}" text-anchor="middle">${esc(xf(tMin))}</text>`;
+  } else {
+    g += `<text class="axis" x="${x0}" y="${H - 6}" text-anchor="start">${esc(xf(tMin))}</text>`;
+    g += `<text class="axis" x="${x1}" y="${H - 6}" text-anchor="end">${esc(xf(tMax))}</text>`;
+    if (x1 - x0 > 230 && spanDays >= 14) {
+      const mid = (tMin + tMax) / 2;
+      g += `<text class="axis" x="${round2(sx(mid))}" y="${H - 6}" text-anchor="middle">${esc(xf(mid))}</text>`;
+    }
+  }
+  const d = xs.map((x, k) => `${k ? 'L' : 'M'}${x} ${yy[k]}`).join(' ');
+  g += `<path class="line" d="${d}"/>`;
+  const showDots = pts.length <= 40;
+  xs.forEach((x, k) => {
+    if (showDots || k === xs.length - 1) g += `<circle class="dot" cx="${x}" cy="${yy[k]}" r="4"/>`;
+  });
+  g += `<text class="end-label" x="${xs[xs.length - 1] + 9}" y="${yy[yy.length - 1] + 4}">${esc(endText)}</text>`;
+  g += `<line class="xhair" x1="0" x2="0" y1="${y1 - 4}" y2="${y0}" visibility="hidden"/>`;
+  g += `<circle class="hl" cx="0" cy="0" r="6" visibility="hidden"/>`;
+  return { svg: `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" aria-hidden="true">${g}</svg>`, xs, ys: yy, top: y1, W };
+}
+
+function barChartSvg(spec, W) {
+  const pts = spec.points;
+  const H = 180;
+  const sc = niceScale(0, Math.max(1, ...pts.map((p) => p.y)), true);
+  const tickText = sc.ticks.map(fmtTick);
+  const x0 = Math.ceil(Math.max(...tickText.map((t) => textW(t)))) + 8;
+  const x1 = W - 4;
+  const y0 = H - 26;
+  const y1 = 18;
+  const n = pts.length;
+  const band = (x1 - x0) / n;
+  const bw = Math.min(24, band * 0.64);
+  const sy = (v) => y0 - (v / sc.hi) * (y0 - y1);
+  const xs = [];
+  const yy = [];
+  let g = '';
+  sc.ticks.forEach((v, k) => {
+    const y = Math.round(sy(v)) + 0.5;
+    g += `<line class="grid" x1="${x0}" x2="${x1}" y1="${y}" y2="${y}"/>`;
+    g += `<text class="axis" x="${x0 - 6}" y="${y + 4}" text-anchor="end">${esc(tickText[k])}</text>`;
+  });
+  const every = Math.max(1, Math.ceil(34 / band));
+  pts.forEach((p, k) => {
+    const cx = round2(x0 + band * k + band / 2);
+    const top = round2(sy(p.y));
+    xs.push(cx);
+    yy.push(top);
+    if (p.y > 0) {
+      const x = round2(cx - bw / 2);
+      const h = y0 - top;
+      const r = Math.min(4, h, bw / 2);
+      g += `<path class="bar" data-i="${k}" d="M${x} ${y0}V${round2(top + r)}Q${x} ${top} ${round2(x + r)} ${top}H${round2(x + bw - r)}Q${round2(x + bw)} ${top} ${round2(x + bw)} ${round2(top + r)}V${y0}Z"/>`;
+    }
+    if ((n - 1 - k) % every === 0) g += `<text class="axis" x="${cx}" y="${H - 6}" text-anchor="middle">${esc(p.label)}</text>`;
+  });
+  // Värdet på sista stapeln (pågående vecka)
+  const lastPt = pts[n - 1];
+  if (lastPt.y > 0) g += `<text class="end-label" x="${xs[n - 1]}" y="${yy[n - 1] - 6}" text-anchor="middle">${esc(spec.fmt(lastPt.y))}</text>`;
+  g += `<rect class="xband" x="0" y="${y1}" width="${round2(band)}" height="${y0 - y1}" visibility="hidden"/>`;
+  return { svg: `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" aria-hidden="true">${g}</svg>`, xs, ys: yy, top: y1, W, band };
+}
+
+function drawCharts(root = document) {
+  root.querySelectorAll('.chart[data-chart]').forEach((box) => {
+    const spec = charts.get(box.dataset.chart);
+    if (!spec || !spec.points.length) return;
+    const W = Math.max(220, Math.floor(box.clientWidth));
+    if (spec.geo && spec.geo.W === W && box.querySelector('svg')) return; // samma bredd – rita inte om
+    spec.geo = spec.type === 'bar' ? barChartSvg(spec, W) : lineChartSvg(spec, W);
+    spec.active = null;
+    const old = box.querySelector('svg');
+    if (old) old.remove();
+    box.insertAdjacentHTML('afterbegin', spec.geo.svg);
+    const tip = box.querySelector('.chart-tip');
+    if (tip) tip.hidden = true;
+  });
+}
+
+function showChartPoint(box, k) {
+  const spec = charts.get(box.dataset.chart);
+  if (!spec || !spec.geo || k == null) return;
+  k = Math.max(0, Math.min(spec.points.length - 1, k));
+  spec.active = k;
+  const g = spec.geo;
+  const svg = box.querySelector('svg');
+  const p = spec.points[k];
+  if (spec.type === 'bar') {
+    svg.querySelectorAll('.bar.hover').forEach((b) => b.classList.remove('hover'));
+    const bar = svg.querySelector(`.bar[data-i="${k}"]`);
+    if (bar) bar.classList.add('hover');
+    const xb = svg.querySelector('.xband');
+    xb.setAttribute('x', round2(g.xs[k] - g.band / 2));
+    xb.setAttribute('visibility', 'visible');
+  } else {
+    const xh = svg.querySelector('.xhair');
+    xh.setAttribute('x1', g.xs[k]);
+    xh.setAttribute('x2', g.xs[k]);
+    xh.setAttribute('visibility', 'visible');
+    const hl = svg.querySelector('.hl');
+    hl.setAttribute('cx', g.xs[k]);
+    hl.setAttribute('cy', g.ys[k]);
+    hl.setAttribute('visibility', 'visible');
+  }
+  const tip = box.querySelector('.chart-tip');
+  tip.textContent = '';
+  const b = document.createElement('b');
+  b.textContent = spec.fmt(p.y);
+  tip.appendChild(b);
+  for (const line of [p.title, p.sub].filter(Boolean)) {
+    const s = document.createElement('span');
+    s.textContent = line;
+    tip.appendChild(s);
+  }
+  tip.hidden = false;
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  const left = Math.max(0, Math.min(g.W - tw, g.xs[k] - tw / 2));
+  let top = g.ys[k] - th - 14;
+  if (top < 0) top = g.ys[k] + 14;
+  tip.style.left = left + 'px';
+  tip.style.top = top + 'px';
+}
+
+function hideChartPoint(box) {
+  const spec = charts.get(box.dataset.chart);
+  if (spec) spec.active = null;
+  const svg = box.querySelector('svg');
+  if (svg) {
+    svg.querySelectorAll('.xhair, .hl, .xband').forEach((x) => x.setAttribute('visibility', 'hidden'));
+    svg.querySelectorAll('.bar.hover').forEach((x) => x.classList.remove('hover'));
+  }
+  const tip = box.querySelector('.chart-tip');
+  if (tip) tip.hidden = true;
+}
+
+function chartPointer(e) {
+  const box = e.target.closest && e.target.closest('.chart[data-chart]');
+  if (!box) {
+    if (e.type === 'pointerdown' || e.pointerType === 'mouse') {
+      document.querySelectorAll('.chart[data-chart]').forEach((c) => { if (charts.get(c.dataset.chart)?.active != null) hideChartPoint(c); });
+    }
+    return;
+  }
+  if (e.type === 'pointermove' && e.pointerType !== 'mouse' && !e.buttons) return;
+  const spec = charts.get(box.dataset.chart);
+  const svg = box.querySelector('svg');
+  if (!spec || !spec.geo || !svg) return;
+  const x = e.clientX - svg.getBoundingClientRect().left;
+  let best = 0;
+  spec.geo.xs.forEach((gx, k) => { if (Math.abs(gx - x) < Math.abs(spec.geo.xs[best] - x)) best = k; });
+  if (best !== spec.active) showChartPoint(box, best);
+}
+
+document.addEventListener('pointerdown', chartPointer);
+document.addEventListener('pointermove', chartPointer);
+document.addEventListener('keydown', (e) => {
+  const box = e.target.classList && e.target.classList.contains('chart') ? e.target : null;
+  const spec = box && charts.get(box.dataset.chart);
+  if (!spec) return;
+  const n = spec.points.length;
+  const k = spec.active ?? n - 1;
+  const moves = { ArrowLeft: k - 1, ArrowRight: k + 1, Home: 0, End: n - 1 };
+  if (e.key in moves) {
+    e.preventDefault();
+    showChartPoint(box, moves[e.key]);
+  } else if (e.key === 'Escape') {
+    hideChartPoint(box);
+  }
+});
+document.addEventListener('focusin', (e) => {
+  if (e.target.classList && e.target.classList.contains('chart') && e.target.dataset.chart) {
+    const spec = charts.get(e.target.dataset.chart);
+    if (spec && spec.active == null && e.target.matches(':focus-visible')) showChartPoint(e.target, spec.points.length - 1);
+  }
+});
+document.addEventListener('focusout', (e) => {
+  if (e.target.classList && e.target.classList.contains('chart') && e.target.dataset.chart) hideChartPoint(e.target);
+});
+
+let chartResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(chartResizeTimer);
+  chartResizeTimer = setTimeout(() => { if (charts.size) drawCharts(); }, 150);
+});
+
+function sparkline(values) {
+  if (values.length < 2) return '<span class="spark" aria-hidden="true"></span>';
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const W = 64;
+  const H = 28;
+  const pad = 3;
+  const sx = (k) => pad + (k / (values.length - 1)) * (W - pad * 2);
+  const sy = (v) => (max === min ? H / 2 : H - pad - ((v - min) / (max - min)) * (H - pad * 2));
+  const pts = values.map((v, k) => `${round2(sx(k))},${round2(sy(v))}`).join(' ');
+  const lx = round2(sx(values.length - 1));
+  const ly = round2(sy(values[values.length - 1]));
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" aria-hidden="true"><polyline points="${pts}"/><circle cx="${lx}" cy="${ly}" r="2.6"/></svg>`;
+}
+
+function miniSeg(items, active, action) {
+  return `<div class="seg-mini" role="group">${items.map(([k, label]) => `<button type="button" data-action="${action}" data-v="${k}" aria-pressed="${k === active}">${esc(label)}</button>`).join('')}</div>`;
+}
+
+/* ---------- Vy: Progress (översikt) ---------- */
+
+function weeklyVolume() {
+  const finished = finishedWorkouts();
+  const cur = startOfWeek(Date.now());
+  const first = finished.length ? startOfWeek(finished[finished.length - 1].startedAt) : cur;
+  const since = Math.round((cur - first) / (7 * DAY_MS)) + 1;
+  const count = Math.max(4, Math.min(12, since));
+  const weeks = [];
+  for (let k = count - 1; k >= 0; k--) {
+    const d = new Date(cur);
+    d.setDate(d.getDate() - 7 * k);
+    weeks.push({ ws: d.getTime(), n: 0, sets: 0, vol: 0 });
+  }
+  const byStart = new Map(weeks.map((w) => [w.ws, w]));
+  for (const w of finished) {
+    const wk = byStart.get(startOfWeek(w.startedAt));
+    if (!wk) continue;
+    const st = workoutStats(w);
+    wk.n++;
+    wk.sets += st.sets;
+    wk.vol += st.volume;
+  }
+  return weeks;
+}
+
+function viewProgress(el) {
+  const finished = finishedWorkouts();
+  let html = `<header class="page-head"><h1>Historik</h1><div class="head-stat">${plural(finished.length, 'pass', 'pass')} totalt</div></header>${histTabs('progress')}`;
+  if (!finished.length) {
+    el.innerHTML = html + `<div class="empty"><p>Här dyker grafer och personbästan upp när du har loggat några pass.</p><a class="btn btn-primary" href="#/">Starta ett pass</a></div>`;
+    return;
+  }
+
+  // Veckovolym
+  const weeks = weeklyVolume();
+  const kg = volMetric === 'kg';
+  const fmtV = (v) => (kg ? `${fmtInt(v)} kg` : `${fmtInt(v)} set`);
+  const full = weeks.slice(0, -1).filter((w) => w.ws >= startOfWeek(finished[finished.length - 1].startedAt));
+  const avg = full.length ? full.reduce((a, w) => a + (kg ? w.vol : w.sets), 0) / full.length : null;
+  const weekEnd = (ws) => { const d = new Date(ws); d.setDate(d.getDate() + 6); return d.getTime(); };
+  const points = weeks.map((w, k) => ({
+    x: w.ws,
+    y: kg ? Math.round(w.vol) : w.sets,
+    label: k === weeks.length - 1 ? 'nu' : `v.${isoWeek(w.ws)}`,
+    title: `Vecka ${isoWeek(w.ws)} · ${fmtShort(w.ws)}–${fmtShort(weekEnd(w.ws))}`,
+    sub: `${plural(w.n, 'pass', 'pass')} · ${kg ? w.sets + ' set' : fmtInt(w.vol) + ' kg'}`
+  }));
+  html += `
+    <section class="card chart-card">
+      <div class="chart-head"><h2>Veckovolym</h2>${miniSeg([['sets', 'Set'], ['kg', 'Kg']], volMetric, 'vol-metric')}</div>
+      <p class="chart-sub">${avg != null ? `Snitt <b>${esc(fmtV(Math.round(avg)))}</b> per vecka` : 'Första veckan'} · denna vecka <b>${esc(fmtV(points[points.length - 1].y))}</b></p>
+      ${chartBox({ type: 'bar', points, fmt: fmtV, aria: `Stapeldiagram: ${kg ? 'kilo' : 'antal set'} per vecka de senaste ${weeks.length} veckorna. Siffrorna finns i tabellen under.` })}
+      <details class="chart-table">
+        <summary>Visa som tabell</summary>
+        <table>
+          <thead><tr><th>Vecka</th><th>Pass</th><th>Set</th><th>Kg</th></tr></thead>
+          <tbody>${[...weeks].reverse().map((w) => `<tr><td>v. ${isoWeek(w.ws)} <span class="muted">(${esc(fmtShort(w.ws))})</span></td><td>${w.n}</td><td>${w.sets}</td><td>${fmtInt(w.vol)}</td></tr>`).join('')}</tbody>
+        </table>
+      </details>
+    </section>`;
+
+  // Senaste rekorden
+  const prs = computeRewards().events.filter((e) => e.pr && e.ex).sort((a, b) => b.at - a.at).slice(0, 5);
+  if (prs.length) {
+    html += `
+      <section class="card">
+        <h2>Senaste rekorden</h2>
+        <div class="pr-list">
+          ${prs.map((e) => `
+            <a class="pr-row" href="#/progress/${encodeURIComponent(e.ex)}">
+              <span class="pr-ic" aria-hidden="true">🏆</span>
+              <span class="grow"><b>${esc(exName(e.ex))}</b><span>${esc(e.sub)}</span></span>
+              <span class="pr-when">${esc(fmtShort(e.at))}</span>
+            </a>`).join('')}
+        </div>
+      </section>`;
+  }
+
+  // Personbästan per övning, grupperat efter passen
+  const idx = historyIndex();
+  const groups = [];
+  const placed = new Set();
+  for (const t of sortedTemplates()) {
+    const ids = [];
+    for (const it of t.items) {
+      for (const id of [it.exerciseId, ...(it.alternates || [])]) {
+        if (idx.has(id) && !placed.has(id)) { ids.push(id); placed.add(id); }
+      }
+    }
+    if (ids.length) groups.push([t.name, ids]);
+  }
+  const rest = [...idx.keys()].filter((id) => !placed.has(id)).sort((a, b) => exName(a).localeCompare(exName(b), 'sv'));
+  if (rest.length) groups.push([groups.length ? 'Övriga övningar' : 'Övningar', rest]);
+
+  html += `<h2 class="section-title">Personbästan</h2><p class="muted small list-hint">Tryck på en övning för att se graf och alla rekord.</p>`;
+  for (const [name, ids] of groups) {
+    html += `<h3 class="group-title">${esc(name)}</h3><div class="list-plain">${ids.map((id) => pbRow(id, idx.get(id))).join('')}</div>`;
+  }
+  el.innerHTML = html;
+}
+
+// "60 kg × 12, 11 · 62,5 kg × 8" (set med samma vikt i rad slås ihop)
+function fmtSetsCompact(sets) {
+  const parts = [];
+  for (const x of sets) {
+    const wt = x.weight || 0;
+    const prev = parts[parts.length - 1];
+    if (prev && prev.w === wt) prev.reps.push(x.reps || 0);
+    else parts.push({ w: wt, reps: [x.reps || 0] });
+  }
+  return parts.map((g) => (g.w ? `${fmtNum(g.w)} kg × ${g.reps.join(', ')}` : `${g.reps.join(', ')} reps`)).join(' · ');
+}
+
+function pbRow(id, sessions) {
+  const rec = exerciseRecords(sessions);
+  const bw = isBodyweight(sessions);
+  const sub = bw
+    ? `Rekord ${rec.reps.maxReps} reps`
+    : `PB ${fmtNum(rec.heavy.top)} kg × ${rec.heavy.topReps}${rec.e1rm ? ` · 1RM ≈ ${fmtNum(roundHalf(rec.e1rm.e1rm))} kg` : ''}`;
+  const values = sessions.slice(-12).map((s) => (bw ? s.maxReps : s.e1rm || s.top));
+  return `
+    <a class="card pb-row" href="#/progress/${encodeURIComponent(id)}">
+      <span class="grow"><span class="pb-name">${esc(exName(id))}</span><span class="pb-sub">${esc(sub)}</span></span>
+      ${sparkline(values)}
+      <span class="chevron" aria-hidden="true">›</span>
+    </a>`;
+}
+
+/* ---------- Vy: Progress för en övning ---------- */
+
+const PROG_METRICS = {
+  top: { tab: 'Vikt', title: 'Tyngsta vikt', unit: 'kg', get: (s) => s.top, sub: (s) => `${fmtNum(s.top)} kg × ${s.topReps}` },
+  e1rm: { tab: '1RM', title: 'Uppskattat 1RM', unit: 'kg', get: (s) => roundHalf(s.e1rm), sub: (s) => s.bestSet ? `Från ${fmtNum(s.bestSet.weight || 0)} kg × ${s.bestSet.reps}` : '' },
+  vol: { tab: 'Volym', title: 'Volym per pass', unit: 'kg', get: (s) => Math.round(s.vol), sub: (s) => plural(s.sets.length, 'set', 'set') },
+  reps: { tab: 'Reps', title: 'Flest reps i ett set', unit: 'reps', get: (s) => s.maxReps, sub: (s) => plural(s.sets.length, 'set', 'set') },
+  total: { tab: 'Totalt', title: 'Totalt antal reps per pass', unit: 'reps', get: (s) => s.total, sub: (s) => plural(s.sets.length, 'set', 'set') }
+};
+const PROG_RANGES = [['3m', '3 mån', 91], ['6m', '6 mån', 182], ['1y', '1 år', 365], ['all', 'Allt', Infinity]];
+
+function viewProgressExercise(el, id, back) {
+  const all = exerciseSessions(id);
+  const name = exName(id);
+  const last = all[all.length - 1];
+  let html = `
+    <header class="topbar">
+      <a class="icon-btn" href="${back}" aria-label="Tillbaka">‹</a>
+      <div class="topbar-title">
+        <div class="title">${esc(name)}</div>
+        <div class="sub">${last ? `${plural(all.length, 'pass', 'pass')} · senast ${esc(fmtDay(last.at))}` : 'Inte loggad än'}</div>
+      </div>
+    </header>`;
+  if (!all.length) {
+    el.innerHTML = html + '<div class="empty"><p>Den här övningen är inte loggad än. Grafen dyker upp efter första passet.</p></div>';
+    return;
+  }
+
+  const bw = isBodyweight(all);
+  const keys = bw ? ['reps', 'total'] : ['top', 'e1rm', 'vol'];
+  const metric = keys.includes(progMetric) ? progMetric : keys[0];
+  const M = PROG_METRICS[metric];
+  const span = last.at - all[0].at;
+  const showRanges = span > 91 * DAY_MS;
+  const range = showRanges ? PROG_RANGES.find((r) => r[0] === progRange) || PROG_RANGES[3] : PROG_RANGES[3];
+  let shown = all.filter((s) => s.at >= Date.now() - range[2] * DAY_MS);
+  const emptyRange = !shown.length;
+  if (emptyRange) shown = all;
+  const rec = exerciseRecords(all);
+
+  // Nyckeltal
+  const first = shown[0];
+  const lastS = shown[shown.length - 1];
+  let tiles;
+  if (bw) {
+    tiles = [
+      [`${rec.reps.maxReps}`, 'Flest reps'],
+      [`${rec.total.total}`, 'Mest reps/pass'],
+      [`${all.length}`, 'Pass']
+    ];
+  } else {
+    const delta = shown.length > 1 ? roundHalf(lastS.e1rm) - roundHalf(first.e1rm) : null;
+    tiles = [
+      [`${fmtNum(rec.heavy.top)} kg`, 'Tyngsta vikt'],
+      [rec.e1rm ? `${fmtNum(roundHalf(rec.e1rm.e1rm))} kg` : '–', 'Uppskattat 1RM'],
+      delta != null ? [signed(delta, ' kg'), `1RM sedan ${fmtShort(first.at)}`] : [`${all.length}`, 'Pass']
+    ];
+  }
+  html += `<div class="stats">${tiles.map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${esc(l)}</span></div>`).join('')}</div>`;
+
+  // Nästa steg
+  const p = progressionFor(id, null, all);
+  const step = weightStep(id, last.top);
+  const stepLink = `<button class="link-btn" data-action="set-step" data-id="${esc(id)}">Viktsteg ${fmtNum(step)} kg${exById(id) && exById(id).step ? '' : ' (auto)'} · ändra</button>`;
+  let next;
+  if (!p) next = `Sätt ett rep-mål för övningen i ett pass (t.ex. 8–12), så säger appen när det är dags att höja vikten.`;
+  else if (p.kind === 'up') next = `<b>Höj till ${fmtNum(p.next)} kg nästa gång.</b> Du klarade ${p.hi} reps i ${setsText(p.need)} senast.`;
+  else if (p.kind === 'plateau') next = `Samma resultat 3 pass i rad på ${fmtNum(p.top)} kg. Tips: sänk till <b>${fmtNum(p.deload)} kg</b> och bygg upp igen.`;
+  else next = `Stanna på <b>${fmtNum(p.top)} kg</b> tills du klarar ${p.hi} reps i ${setsText(p.need)}. Senast: ${p.reps.join(' · ')}.`;
+  html += `
+    <section class="card next-card${p && p.kind === 'up' ? ' up' : ''}">
+      <div class="next-top"><span aria-hidden="true">${p && p.kind === 'up' ? '💪' : p && p.kind === 'plateau' ? '💡' : '🎯'}</span><b>Nästa gång</b></div>
+      <p>${next}</p>
+      ${bw ? '' : stepLink}
+    </section>`;
+
+  // Graf
+  const points = shown.map((s) => ({ x: s.at, y: M.get(s), title: cap(fmtDay(s.at)), sub: M.sub(s) }));
+  const fmtV = (v) => `${fmtNum(v)} ${M.unit}`;
+  html += `
+    <section class="card chart-card">
+      <div class="chart-head"><h2>${esc(M.title)}</h2>${keys.length > 1 ? miniSeg(keys.map((k) => [k, PROG_METRICS[k].tab]), metric, 'prog-metric') : ''}</div>
+      ${showRanges ? `<div class="chips-row range-row">${PROG_RANGES.map(([k, label]) => `<button class="filter-chip${range[0] === k ? ' active' : ''}" data-action="prog-range" data-v="${k}">${label}</button>`).join('')}</div>` : ''}
+      ${emptyRange ? `<p class="chart-sub">Inga pass senaste ${esc(range[1])} – visar allt.</p>` : ''}
+      ${points.length === 1 ? '<p class="chart-sub">Ett pass hittills – linjen växer fram efter nästa pass.</p>' : ''}
+      ${chartBox({ type: 'line', points, fmt: fmtV, aria: `Linjediagram: ${M.title.toLowerCase()} för ${name}, ${plural(points.length, 'pass', 'pass')}. Alla värden finns i listan Alla pass längre ned.` })}
+      ${metric === 'e1rm' ? '<p class="chart-note">Räknas fram ur ditt bästa set med Epleys formel – ett riktmärke, inget du behöver testa.</p>' : ''}
+    </section>`;
+
+  // Rekord
+  const recRow = (label, value, s) => `<div class="rec-row"><span>${esc(label)}</span><b>${esc(value)}</b><a href="#/historik/${esc(s.wid)}">${esc(fmtDay(s.at))}</a></div>`;
+  const rows = bw
+    ? [
+        recRow('Flest reps i ett set', `${rec.reps.maxReps} reps`, rec.reps),
+        recRow('Flest reps i ett pass', `${rec.total.total} reps`, rec.total)
+      ]
+    : [
+        recRow('Tyngsta vikt', `${fmtNum(rec.heavy.top)} kg × ${rec.heavy.topReps}`, rec.heavy),
+        rec.e1rm ? recRow('Bästa 1RM (uppskattat)', `${fmtNum(roundHalf(rec.e1rm.e1rm))} kg`, rec.e1rm) : '',
+        recRow('Flest reps i ett set', `${rec.reps.maxReps} × ${fmtNum(rec.reps.maxRepsW)} kg`, rec.reps),
+        rec.vol ? recRow('Största volym i ett pass', `${fmtInt(rec.vol.vol)} kg`, rec.vol) : ''
+      ];
+  html += `<section class="card"><h2>Rekord</h2><div class="rec-list">${rows.join('')}</div></section>`;
+
+  // Alla pass (nyast först) – samma siffror som grafen, som lista
+  let best = -1;
+  const prAt = new Set();
+  for (const s of all) {
+    const v = bw ? s.maxReps : s.top;
+    if (best >= 0 && v > best) prAt.add(s.wid);
+    best = Math.max(best, v);
+  }
+  html += `<h2 class="section-title">Alla pass</h2><div class="list-plain">`;
+  for (const s of [...all].reverse()) {
+    const setsTxt = fmtSetsCompact(s.sets);
+    html += `
+      <a class="card sess-row" href="#/historik/${esc(s.wid)}">
+        <div class="sess-top"><b>${esc(cap(fmtDay(s.at)))}</b>${prAt.has(s.wid) ? '<span class="pr-tag">🏆 Rekord</span>' : ''}<span class="sess-val">${bw ? `${s.total} reps` : `1RM ≈ ${fmtNum(roundHalf(s.e1rm))} kg`}</span></div>
+        <div class="sess-sets">${esc(setsTxt)}</div>
+      </a>`;
+  }
+  html += `</div>`;
+  el.innerHTML = html;
 }
 
 /* =================================================================
@@ -3366,6 +4132,37 @@ const actions = {
     saveNow('workouts', w);
     refreshCard(i);
   },
+  'apply-progression': (el) => {
+    const w = currentWorkout;
+    const i = Number(el.dataset.ex);
+    const entry = w && w.exercises[i];
+    const wt = parseWeight(el.dataset.w);
+    if (!entry || wt == null) return;
+    const reps = parseReps(el.dataset.r);
+    for (const s of entry.sets) {
+      if (s.done) continue;
+      s.weight = wt;
+      if (reps) s.reps = reps;
+    }
+    saveNow('workouts', w);
+    refreshCard(i);
+    toast(`Ny vikt: ${fmtNum(wt)} kg 💪`);
+  },
+  'undo-progression': (el) => {
+    const w = currentWorkout;
+    const i = Number(el.dataset.ex);
+    const entry = w && w.exercises[i];
+    if (!entry) return;
+    const prev = prevFor(w, entry);
+    entry.sets.forEach((s, j) => {
+      if (s.done) return;
+      const p = prev ? (prev.sets[j] || prev.sets[prev.sets.length - 1]) : null;
+      s.weight = p ? p.weight : null;
+      s.reps = p ? p.reps : null;
+    });
+    saveNow('workouts', w);
+    refreshCard(i);
+  },
   'add-set': (el) => {
     const w = currentWorkout;
     const i = Number(el.dataset.ex);
@@ -3406,6 +4203,8 @@ const actions = {
     const opts = alts.map((id) => ({ label: `⇄  Byt till ${exName(id)}`, value: 'alt:' + id }));
     if (i > 0) opts.push({ label: '↑  Flytta upp', value: 'up' });
     if (i < w.exercises.length - 1) opts.push({ label: '↓  Flytta ned', value: 'down' });
+    opts.push({ label: '📈  Visa progress', value: 'progress' });
+    opts.push({ label: `⚖️  Viktsteg: ${fmtNum(weightStep(entry.exerciseId, Math.max(0, ...entry.sets.map((s) => s.weight || 0))))} kg`, value: 'step' });
     opts.push({ label: '⇄  Byt till en annan övning', value: 'swap' });
     opts.push({ label: '✎  Byt namn på övningen', value: 'rename' });
     opts.push({ label: 'Ta bort övningen från passet', value: 'remove', danger: true });
@@ -3415,7 +4214,14 @@ const actions = {
     const confirmDrop = () => (hasDone
       ? confirmSheet({ title: 'Byta övning?', text: 'Avbockade set för den här övningen i passet raderas.', ok: 'Byt övning', danger: true })
       : Promise.resolve(true));
-    if (v === 'up' || v === 'down') {
+    if (v === 'progress') {
+      flushSaves();
+      location.hash = `#/progress/${encodeURIComponent(entry.exerciseId)}${currentMode === 'active' ? '/pass' : ''}`;
+      return;
+    } else if (v === 'step') {
+      if (await stepSheet(entry.exerciseId)) rerender();
+      return;
+    } else if (v === 'up' || v === 'down') {
       const j = v === 'up' ? i - 1 : i + 1;
       [w.exercises[i], w.exercises[j]] = [w.exercises[j], w.exercises[i]];
     } else if (v === 'rename') {
@@ -3662,6 +4468,23 @@ const actions = {
     putRec('exercises', ex);
     rerender();
     toast('Namnet är ändrat');
+  },
+
+  // Progress
+  'vol-metric': (el) => {
+    volMetric = el.dataset.v === 'kg' ? 'kg' : 'sets';
+    rerender();
+  },
+  'prog-metric': (el) => {
+    if (PROG_METRICS[el.dataset.v]) progMetric = el.dataset.v;
+    rerender();
+  },
+  'prog-range': (el) => {
+    if (PROG_RANGES.some((r) => r[0] === el.dataset.v)) progRange = el.dataset.v;
+    rerender();
+  },
+  'set-step': async (el) => {
+    if (await stepSheet(el.dataset.id)) rerender();
   },
 
   // Recept
