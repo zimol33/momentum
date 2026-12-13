@@ -1,39 +1,52 @@
 'use strict';
 
 /* =================================================================
-   Momentum – träningslogg, recept och inköpslista (PWA)
+   Momentum – träningslogg, poäng, recept, matdagbok och inköpslista (PWA)
    -----------------------------------------------------------------
    All data sparas lokalt i telefonen (IndexedDB). Ingen server,
    inget konto. Backup görs med Exportera/Importera under "Mer".
 
-   Datastruktur (SCHEMA_VERSION 2):
+   Datastruktur (SCHEMA_VERSION 3):
      exercise: { id, name, archived, createdAt }
      template: { id, name, order, createdAt,
                  items: [{ exerciseId, sets, reps, alternates: [exerciseId] }] }
      workout:  { id, templateId, name, startedAt, finishedAt, note,
                  exercises: [{ exerciseId, target: { sets, reps } | null, alternates,
                                sets: [{ weight, reps, done, doneAt }] }] }
-     recipe (egna): { id, name, category, servings, time, tags, steps, nutrition,
+     recipe (egna): { id, name, category, servings, time, tags, steps, nutrition, cost,
                       ingredients: [{ amount, unit, name, section }] }
+     foodlog:  { id, date: 'ÅÅÅÅ-MM-DD', at, recipeId | null, name, portions,
+                 per: { kcal, protein, carbs, fat }, cost }   (värden per portion)
      meta.food: { plan: [{ id, recipeId, portions }], checked: { nyckel: true },
                   extras: [{ id, name, section, checked }], favorites: [receptId] }
+     meta.rewards: { purchases: [{ item, cost, at }], equipped: { theme, avatar, fx },
+                     seenBadges: [medalj-id] }
+     Poängen sparas inte – de räknas fram från historiken varje gång.
 
    Ändras strukturen: höj SCHEMA_VERSION och lägg till ett steg i
    migrateData() – då uppgraderas gammal data (och gamla backupfiler)
    automatiskt och inget försvinner.
    ================================================================= */
 
-const APP_VERSION = '1.1.0';
-const SCHEMA_VERSION = 2;
+const APP_VERSION = '1.2.0';
+const SCHEMA_VERSION = 3;
 const DB_NAME = 'momentum';
-const DB_VERSION = 2;
-const DATA_STORES = ['exercises', 'templates', 'workouts', 'recipes'];
-const DEFAULT_SETTINGS = { restSeconds: 120, bodyWeight: null, kcalGoal: null, avoid: ['valnöt'] };
+const DB_VERSION = 3;
+const DATA_STORES = ['exercises', 'templates', 'workouts', 'recipes', 'foodlog'];
+const DEFAULT_SETTINGS = { restSeconds: 120, bodyWeight: null, kcalGoal: null, avoid: ['valnöt'], weeklyGoal: 3, recipeSort: 'standard' };
 const REST_OPTIONS = [0, 60, 90, 120, 150, 180, 240, 300];
 const BACKUP_REMIND_DAYS = 14;
 const PROTEIN_PER_KG = 1.8;
 
 const emptyFood = () => ({ plan: [], checked: {}, extras: [], favorites: [] });
+const emptyRewards = () => ({ purchases: [], equipped: { theme: 'standard', avatar: 'kyckling', fx: 'konfetti' }, seenBadges: [] });
+const RECIPE_SORTS = [
+  ['standard', 'Kategori'],
+  ['pris', 'Billigast först'],
+  ['pkr', 'Mest protein per krona'],
+  ['protein', 'Mest protein'],
+  ['tid', 'Snabbast']
+];
 
 /* ---------- Små hjälpfunktioner ---------- */
 
@@ -177,6 +190,9 @@ const DB = {
         if (event.oldVersion < 2) {
           db.createObjectStore('recipes', { keyPath: 'id' });
         }
+        if (event.oldVersion < 3) {
+          db.createObjectStore('foodlog', { keyPath: 'id' });
+        }
       };
       let blockedTimer = null;
       req.onsuccess = () => {
@@ -257,6 +273,7 @@ const DB = {
     ops.push({ store: 'meta', type: 'put', key: 'schemaVersion', value: SCHEMA_VERSION });
     ops.push({ store: 'meta', type: 'put', key: 'settings', value: data.settings });
     ops.push({ store: 'meta', type: 'put', key: 'food', value: data.food });
+    ops.push({ store: 'meta', type: 'put', key: 'rewards', value: data.rewards });
     return this.write(ops);
   }
 };
@@ -273,6 +290,7 @@ const delRec = (store, key) => persist([{ store, type: 'delete', key }]);
 const setMeta = (key, value) => persist([{ store: 'meta', type: 'put', key, value }]);
 const saveFood = () => setMeta('food', state.food);
 const saveSettings = () => setMeta('settings', state.settings);
+const saveRewards = () => setMeta('rewards', state.rewards);
 
 // Fördröjd sparning medan man skriver (sparar 0,4 s efter sista knapptryck)
 const pendingSaves = new Map();
@@ -493,7 +511,13 @@ function migrateData(data) {
     if (!data.food || typeof data.food !== 'object') data.food = emptyFood();
     v = 2;
   }
-  // Nästa ändring: if (v < 3) { ...; v = 3; }
+  if (v < 3) {
+    // v3: matdagbok och poäng/belöningar (köp i butiken)
+    if (!Array.isArray(data.foodlog)) data.foodlog = [];
+    if (!data.rewards || typeof data.rewards !== 'object') data.rewards = emptyRewards();
+    v = 3;
+  }
+  // Nästa ändring: if (v < 4) { ...; v = 4; }
   data.schemaVersion = v;
   return data;
 }
@@ -583,8 +607,44 @@ function normalizeData(data) {
           fat: numOrNull(r.nutrition.fat)
         }
       : null,
+    cost: numOrNull(r.cost) != null && r.cost >= 0 ? Math.round(r.cost * 10) / 10 : null,
     createdAt: numOrNull(r.createdAt) ?? Date.now()
   }));
+
+  const foodlog = arr(data.foodlog).filter(hasId).map((x) => {
+    const at = numOrNull(x.at) ?? Date.now();
+    const per = x.per && typeof x.per === 'object' ? x.per : {};
+    const portions = numOrNull(x.portions);
+    return {
+      ...x,
+      id: String(x.id),
+      date: /^\d{4}-\d{2}-\d{2}$/.test(x.date) ? x.date : toDateInput(at),
+      at,
+      recipeId: x.recipeId != null ? String(x.recipeId) : null,
+      name: String(x.name ?? 'Måltid').slice(0, 80),
+      portions: portions != null && portions > 0 && portions <= 50 ? portions : 1,
+      per: { kcal: numOrNull(per.kcal), protein: numOrNull(per.protein), carbs: numOrNull(per.carbs), fat: numOrNull(per.fat) },
+      cost: numOrNull(x.cost)
+    };
+  });
+
+  const rw = data.rewards && typeof data.rewards === 'object' ? data.rewards : {};
+  const eq = rw.equipped && typeof rw.equipped === 'object' ? rw.equipped : {};
+  const defaults = emptyRewards();
+  const rewards = {
+    ...rw,
+    purchases: arr(rw.purchases).filter((x) => x && typeof x.item === 'string').map((x) => ({
+      item: x.item,
+      cost: Math.max(0, numOrNull(x.cost) ?? 0),
+      at: numOrNull(x.at) ?? Date.now()
+    })),
+    equipped: {
+      theme: typeof eq.theme === 'string' ? eq.theme : defaults.equipped.theme,
+      avatar: typeof eq.avatar === 'string' ? eq.avatar : defaults.equipped.avatar,
+      fx: typeof eq.fx === 'string' ? eq.fx : defaults.equipped.fx
+    },
+    seenBadges: arr(rw.seenBadges).map(String)
+  };
 
   const f = data.food && typeof data.food === 'object' ? data.food : {};
   const food = {
@@ -610,8 +670,10 @@ function normalizeData(data) {
   s.bodyWeight = numOrNull(s.bodyWeight) && s.bodyWeight >= 20 && s.bodyWeight <= 400 ? s.bodyWeight : null;
   s.kcalGoal = numOrNull(s.kcalGoal) && s.kcalGoal >= 800 && s.kcalGoal <= 10000 ? Math.round(s.kcalGoal) : null;
   s.avoid = Array.isArray(s.avoid) ? s.avoid.map(lower).filter(Boolean).slice(0, 20) : [...DEFAULT_SETTINGS.avoid];
+  s.weeklyGoal = clampInt(s.weeklyGoal, 1, 7, DEFAULT_SETTINGS.weeklyGoal);
+  if (!RECIPE_SORTS.some(([k]) => k === s.recipeSort)) s.recipeSort = DEFAULT_SETTINGS.recipeSort;
 
-  return { schemaVersion: data.schemaVersion, exercises, templates, workouts, recipes, food, settings: s };
+  return { schemaVersion: data.schemaVersion, exercises, templates, workouts, recipes, foodlog, food, rewards, settings: s };
 }
 
 /* =================================================================
@@ -623,26 +685,30 @@ const state = {
   templates: [],
   workouts: [],
   recipes: [],
+  foodlog: [],
   food: emptyFood(),
+  rewards: emptyRewards(),
   settings: { ...DEFAULT_SETTINGS },
   meta: { onboarded: false, lastBackupAt: null, backupSnoozedAt: null }
 };
 
 async function loadAll() {
-  const [exercises, templates, workouts, recipes, meta] = await Promise.all([
-    DB.getAll('exercises'), DB.getAll('templates'), DB.getAll('workouts'), DB.getAll('recipes'), DB.getMeta()
+  const [exercises, templates, workouts, recipes, foodlog, meta] = await Promise.all([
+    DB.getAll('exercises'), DB.getAll('templates'), DB.getAll('workouts'), DB.getAll('recipes'), DB.getAll('foodlog'), DB.getMeta()
   ]);
   const stored = Number(meta.schemaVersion) || 0;
   const data = normalizeData(migrateData({
     schemaVersion: stored || SCHEMA_VERSION,
-    exercises, templates, workouts, recipes, food: meta.food, settings: meta.settings
+    exercises, templates, workouts, recipes, foodlog, food: meta.food, rewards: meta.rewards, settings: meta.settings
   }));
 
   state.exercises = data.exercises;
   state.templates = data.templates;
   state.workouts = data.workouts;
   state.recipes = data.recipes;
+  state.foodlog = data.foodlog;
   state.food = data.food;
+  state.rewards = data.rewards;
   state.settings = data.settings;
   state.meta.onboarded = !!meta.onboarded;
   state.meta.lastBackupAt = numOrNull(meta.lastBackupAt);
@@ -868,6 +934,478 @@ function buildShoppingList() {
     items.push({ key: 'x:' + x.id, id: x.id, name: cap(x.name), section: x.section, qtyText: '', sources: [], checked: x.checked, extra: true });
   }
   return items;
+}
+
+/* =================================================================
+   Matdagbok – data
+   ================================================================= */
+
+const todayKey = () => toDateInput(Date.now());
+
+function dateFromKey(key) {
+  const [y, m, d] = key.split('-').map(Number);
+  return new Date(y, m - 1, d).getTime();
+}
+
+function shiftDay(key, delta) {
+  const d = new Date(dateFromKey(key));
+  d.setDate(d.getDate() + delta);
+  return toDateInput(d.getTime());
+}
+
+const fmtDayKey = (key) => cap(fmtDay(dateFromKey(key)));
+const foodlogFor = (key) => state.foodlog.filter((x) => x.date === key).sort((a, b) => a.at - b.at);
+
+function dayTotals(entries) {
+  const t = { kcal: 0, protein: 0, carbs: 0, fat: 0, cost: 0 };
+  for (const x of entries) {
+    for (const k of ['kcal', 'protein', 'carbs', 'fat']) t[k] += (x.per[k] || 0) * x.portions;
+    t.cost += (x.cost || 0) * x.portions;
+  }
+  return t;
+}
+
+function addFoodEntry({ recipe = null, name = '', per = null, cost = null, portions = 1, date = todayKey() }) {
+  // Loggar man i efterhand på en annan dag hamnar tiden mitt på den dagen
+  const at = date === todayKey() ? Date.now() : dateFromKey(date) + 12 * 3600000;
+  const n = recipe ? recipe.nutrition || {} : per || {};
+  const entry = {
+    id: uid(),
+    date,
+    at,
+    recipeId: recipe ? recipe.id : null,
+    name: String(recipe ? recipe.name : name).slice(0, 80),
+    portions,
+    per: { kcal: numOrNull(n.kcal), protein: numOrNull(n.protein), carbs: numOrNull(n.carbs), fat: numOrNull(n.fat) },
+    cost: recipe ? numOrNull(recipe.cost) : numOrNull(cost)
+  };
+  state.foodlog.push(entry);
+  putRec('foodlog', entry);
+  return entry;
+}
+
+const fmtPortions = (p) => (p === 0.5 ? '½ portion' : p === 1 ? '1 portion' : `${niceNum(p).replace('.', ',')} portioner`);
+
+/* =================================================================
+   Poäng, nivåer, medaljer, veckans utmaningar och butik
+   -----------------------------------------------------------------
+   Poängen räknas fram från historiken varje gång (inget saldo sparas),
+   så ändrar eller tar man bort ett pass blir poängen ändå rätt.
+   Bara köpen i butiken sparas (state.rewards).
+   ================================================================= */
+
+const PTS = {
+  workout: 50,      // genomfört pass
+  perSet: 3,        // per avbockat set …
+  maxSets: 40,      // … upp till 40 set per pass
+  prWeight: 40,     // ny tyngsta vikt i en övning
+  prReps: 20,       // fler reps på din tyngsta vikt
+  week: 100,        // veckomålet nått
+  streakStep: 25,   // extra per vecka i rad
+  streakMax: 200,
+  protein: 15,      // proteinmålet nått en dag
+  kcal: 10          // kalorimålet (minst 90 %) nått en dag
+};
+
+const LEVEL_TITLES = ['Nybörjare', 'Gymbesökare', 'Stammis', 'Järnflyttare', 'Gymråtta', 'Pumpmästare',
+  'Kraftpaket', 'Stålmuskel', 'Järnjätte', 'Titan', 'Legend'];
+
+// Nivå n börjar på 125·n·(n−1) poäng: 0, 250, 750, 1 500, 2 500, 3 750 …
+const levelStart = (n) => 125 * n * (n - 1);
+
+function levelFor(total) {
+  let level = 1;
+  while (total >= levelStart(level + 1)) level++;
+  const title = level <= LEVEL_TITLES.length ? LEVEL_TITLES[level - 1] : `Legend ${level - LEVEL_TITLES.length + 1}`;
+  return { level, title, start: levelStart(level), next: levelStart(level + 1) };
+}
+
+const BADGES = [
+  { id: 'pass-1', icon: '🎉', name: 'Första passet', desc: 'Logga ditt första pass.', pts: 50, metric: 'workouts', goal: 1 },
+  { id: 'pass-10', icon: '🔟', name: '10 pass', desc: 'Logga 10 pass.', pts: 100, metric: 'workouts', goal: 10 },
+  { id: 'pass-25', icon: '🏅', name: '25 pass', desc: 'Logga 25 pass.', pts: 200, metric: 'workouts', goal: 25 },
+  { id: 'pass-50', icon: '🥈', name: '50 pass', desc: 'Logga 50 pass.', pts: 300, metric: 'workouts', goal: 50 },
+  { id: 'pass-100', icon: '🥇', name: '100 pass', desc: 'Logga 100 pass.', pts: 500, metric: 'workouts', goal: 100 },
+  { id: 'pass-250', icon: '🏆', name: '250 pass', desc: 'Logga 250 pass.', pts: 1000, metric: 'workouts', goal: 250 },
+  { id: 'pb-1', icon: '📈', name: 'Första personbästat', desc: 'Slå ditt eget rekord i en övning.', pts: 50, metric: 'prs', goal: 1 },
+  { id: 'pb-10', icon: '🚀', name: '10 personbästan', desc: 'Slå 10 personbästan.', pts: 150, metric: 'prs', goal: 10 },
+  { id: 'pb-50', icon: '⭐', name: '50 personbästan', desc: 'Slå 50 personbästan.', pts: 400, metric: 'prs', goal: 50 },
+  { id: 'pb-100', icon: '🌟', name: '100 personbästan', desc: 'Slå 100 personbästan.', pts: 800, metric: 'prs', goal: 100 },
+  { id: 'ton-10', icon: '🏋️', name: '10 ton', desc: 'Lyft totalt 10 ton (vikt × reps i alla set).', pts: 100, metric: 'volume', goal: 10000 },
+  { id: 'ton-100', icon: '🦾', name: '100 ton', desc: 'Lyft totalt 100 ton.', pts: 300, metric: 'volume', goal: 100000 },
+  { id: 'ton-500', icon: '🐘', name: '500 ton', desc: 'Lyft totalt 500 ton.', pts: 600, metric: 'volume', goal: 500000 },
+  { id: 'ton-1000', icon: '🐋', name: '1 000 ton', desc: 'Lyft totalt 1 000 ton.', pts: 1000, metric: 'volume', goal: 1000000 },
+  { id: 'streak-2', icon: '🔥', name: '2 veckor i rad', desc: 'Nå veckomålet två veckor i rad.', pts: 100, metric: 'streak', goal: 2 },
+  { id: 'streak-4', icon: '🔥', name: 'En månad i rad', desc: 'Nå veckomålet fyra veckor i rad.', pts: 250, metric: 'streak', goal: 4 },
+  { id: 'streak-8', icon: '☄️', name: '8 veckor i rad', desc: 'Nå veckomålet åtta veckor i rad.', pts: 500, metric: 'streak', goal: 8 },
+  { id: 'streak-12', icon: '🌋', name: '12 veckor i rad', desc: 'Nå veckomålet tolv veckor i rad.', pts: 800, metric: 'streak', goal: 12 },
+  { id: 'hundra', icon: '💯', name: 'Tresiffrigt', desc: 'Lyft minst 100 kg i någon övning.', pts: 100, metric: 'maxWeight', goal: 100 },
+  { id: 'kroppsvikt', icon: '⚖️', name: 'Din egen vikt', desc: 'Lyft minst din kroppsvikt i någon övning (ange vikten under Mat → mål).', pts: 100, metric: 'bodyLift', goal: 1 },
+  { id: 'helprogram', icon: '🧩', name: 'Hela programmet', desc: 'Kör alla dina pass under samma vecka.', pts: 100, metric: 'fullProgram', goal: 1 },
+  { id: 'morgon', icon: '🌅', name: 'Morgonpigg', desc: 'Starta ett pass mellan kl. 05 och 08.', pts: 50, metric: 'morning', goal: 1 },
+  { id: 'natt', icon: '🦉', name: 'Nattuggla', desc: 'Starta ett pass efter kl. 21 (eller mitt i natten).', pts: 50, metric: 'night', goal: 1 },
+  { id: 'comeback', icon: '💪', name: 'Comeback', desc: 'Träna igen efter minst två veckors uppehåll.', pts: 50, metric: 'comeback', goal: 1 },
+  { id: 'mat-7', icon: '🥗', name: 'Matloggare', desc: 'Logga mat i matdagboken 7 dagar.', pts: 50, metric: 'foodDays', goal: 7 },
+  { id: 'mat-30', icon: '📒', name: 'Matdagboksproffs', desc: 'Logga mat 30 dagar.', pts: 150, metric: 'foodDays', goal: 30 },
+  { id: 'protein-7', icon: '🥩', name: 'Proteinvecka', desc: 'Nå proteinmålet 7 dagar i rad.', pts: 150, metric: 'proteinStreak', goal: 7 },
+  { id: 'kock', icon: '🍳', name: 'Kocken', desc: 'Skapa ett eget recept.', pts: 30, metric: 'ownRecipes', goal: 1 }
+];
+
+const THEMES = [
+  { id: 'standard', name: 'Himmelsblå', price: 0, colors: ['#1a72d6', '#e3f0fd'], bg: '#f2f7fd' },
+  { id: 'mint', name: 'Mint', price: 400, colors: ['#0b7d61', '#dcf5ec'], bg: '#f1faf6' },
+  { id: 'lavendel', name: 'Lavendel', price: 600, colors: ['#6a4bd6', '#eee9fd'], bg: '#f6f4fe' },
+  { id: 'korall', name: 'Korall', price: 800, colors: ['#c8432f', '#fde9e5'], bg: '#fdf6f4' },
+  { id: 'skog', name: 'Skog', price: 1000, colors: ['#2e7d32', '#e3f2e4'], bg: '#f3f8f3' },
+  { id: 'solnedgang', name: 'Solnedgång', price: 1500, colors: ['#c2410c', '#ffe4ef'], bg: '#fff8f3' },
+  { id: 'midnatt', name: 'Midnatt (mörkt)', price: 2000, colors: ['#2563d9', '#0b1220'], bg: '#0b1220', minLevel: 5, dark: true },
+  { id: 'guld', name: 'Guld', price: 4000, colors: ['#8f6300', '#fbf1d6'], bg: '#fbf8ef', minLevel: 8 }
+];
+
+const AVATARS = [
+  { id: 'kyckling', icon: '🐣', name: 'Kycklingen', price: 0 },
+  { id: 'varg', icon: '🐺', name: 'Vargen', price: 200 },
+  { id: 'rav', icon: '🦊', name: 'Räven', price: 200 },
+  { id: 'bjorn', icon: '🐻', name: 'Björnen', price: 300 },
+  { id: 'tiger', icon: '🐯', name: 'Tigern', price: 400 },
+  { id: 'lejon', icon: '🦁', name: 'Lejonet', price: 500 },
+  { id: 'gorilla', icon: '🦍', name: 'Gorillan', price: 600 },
+  { id: 'haj', icon: '🦈', name: 'Hajen', price: 600 },
+  { id: 'robot', icon: '🤖', name: 'Roboten', price: 800 },
+  { id: 'drake', icon: '🐉', name: 'Draken', price: 1000 },
+  { id: 'enhorning', icon: '🦄', name: 'Enhörningen', price: 1200 },
+  { id: 'krona', icon: '👑', name: 'Kronan', price: 3000, minLevel: 10 },
+  { id: 'diamant', icon: '💎', name: 'Diamanten', price: 5000, minLevel: 11 }
+];
+
+const FX = [
+  { id: 'konfetti', name: 'Konfetti', price: 0, chars: null },
+  { id: 'muskler', name: 'Muskelregn', price: 500, chars: ['💪'] },
+  { id: 'eld', name: 'Eldregn', price: 700, chars: ['🔥'] },
+  { id: 'fyrverkeri', name: 'Fyrverkeri', price: 1000, chars: ['🎆', '✨', '🎇'], burst: true },
+  { id: 'guldregn', name: 'Guldregn', price: 1500, chars: ['🪙', '⭐', '✨'] }
+];
+
+const SHOP = {
+  theme: THEMES,
+  avatar: AVATARS,
+  fx: FX
+};
+
+const shopItem = (kind, id) => (SHOP[kind] || []).find((x) => x.id === id) || null;
+const owns = (kind, id) => {
+  const item = shopItem(kind, id);
+  return !!item && (item.price === 0 || state.rewards.purchases.some((p) => p.item === `${kind}:${id}`));
+};
+const equipped = (kind) => {
+  const id = state.rewards.equipped[kind];
+  return owns(kind, id) ? shopItem(kind, id) : SHOP[kind][0];
+};
+const avatarIcon = () => equipped('avatar').icon;
+
+function weekIndex(weekStart) {
+  return Math.round(weekStart / (7 * DAY_MS));
+}
+
+// Räknar fram alla poäng, medaljer och utmaningar ur historiken
+function computeRewards() {
+  const events = [];
+  const add = (key, at, pts, icon, text, sub = '', extra = {}) => events.push({ key, at, pts, icon, text, sub, ...extra });
+
+  const workouts = state.workouts
+    .filter((w) => w.finishedAt && w.exercises.some((e) => e.sets.some((s) => s.done)))
+    .sort((a, b) => a.startedAt - b.startedAt);
+  const goal = state.settings.weeklyGoal;
+  const bodyWeight = state.settings.bodyWeight;
+  const tplIds = state.templates.map((t) => t.id);
+
+  const badgeAt = {};
+  const value = { workouts: 0, prs: 0, volume: 0, streak: 0, maxWeight: 0, bodyLift: 0, fullProgram: 0, morning: 0, night: 0, comeback: 0, foodDays: 0, proteinStreak: 0, ownRecipes: 0 };
+  const bump = (metric, v, at) => {
+    value[metric] = Math.max(value[metric], v);
+    for (const b of BADGES) {
+      if (b.metric === metric && !(b.id in badgeAt) && value[metric] >= b.goal) badgeAt[b.id] = at;
+    }
+  };
+
+  const records = new Map();        // övning → { w: tyngsta vikt, reps: reps på den vikten }
+  const weeks = new Map();          // måndag → { n, sets, reachedAt, tpls, prs: [], known: Set, sorted: [] }
+  const weekOf = (ts) => {
+    const ws = startOfWeek(ts);
+    if (!weeks.has(ws)) weeks.set(ws, { ws, n: 0, sets: 0, setsAt: [], reachedAt: null, tpls: new Set(), prs: [], known: new Set(records.keys()), protein: [], food: [] });
+    return weeks.get(ws);
+  };
+  let prevStart = null;
+
+  for (const w of workouts) {
+    const wk = weekOf(w.startedAt);
+    const at = w.finishedAt;
+    let sets = 0;
+    let vol = 0;
+    const seen = new Map();
+    for (const e of w.exercises) {
+      const done = e.sets.filter((s) => s.done);
+      if (!done.length) continue;
+      sets += done.length;
+      let top = -1;
+      let topReps = 0;
+      for (const s of done) {
+        const wt = s.weight || 0;
+        const r = s.reps || 0;
+        vol += wt * r;
+        if (wt > top) { top = wt; topReps = r; } else if (wt === top && r > topReps) topReps = r;
+      }
+      const rec = records.get(e.exerciseId);
+      if (rec && (top > rec.w || (top === rec.w && topReps > rec.reps))) {
+        const n = (seen.get(e.exerciseId) || 0) + 1;
+        seen.set(e.exerciseId, n);
+        const heavier = top > rec.w;
+        value.prs++;
+        add(`pr:${w.id}:${e.exerciseId}:${n}`, at, heavier ? PTS.prWeight : PTS.prReps, '🏆',
+          `Personbästa: ${exName(e.exerciseId)}`,
+          heavier ? `${fmtNum(top)} kg (förra rekordet ${fmtNum(rec.w)} kg)` : `${topReps} reps på ${fmtNum(top)} kg`,
+          { wid: w.id, pr: true });
+        bump('prs', value.prs, at);
+        wk.prs.push({ ex: e.exerciseId, at });
+      }
+      if (!rec || top > rec.w || (top === rec.w && topReps > rec.reps)) records.set(e.exerciseId, { w: top, reps: topReps });
+      bump('maxWeight', top, at);
+      if (bodyWeight && top >= bodyWeight) bump('bodyLift', 1, at);
+    }
+    add(`w:${w.id}`, at, PTS.workout + Math.min(sets, PTS.maxSets) * PTS.perSet, '🏋️', `Pass: ${w.name}`,
+      `${PTS.workout} för passet + ${PTS.perSet} per set (${sets} set)`, { wid: w.id });
+    value.workouts++;
+    bump('workouts', value.workouts, at);
+    value.volume += vol;
+    bump('volume', value.volume, at);
+    const hour = new Date(w.startedAt).getHours();
+    if (hour >= 5 && hour < 8) bump('morning', 1, at);
+    if (hour >= 21 || hour < 4) bump('night', 1, at);
+    if (prevStart != null && w.startedAt - prevStart >= 14 * DAY_MS) bump('comeback', 1, at);
+    prevStart = w.startedAt;
+
+    wk.n++;
+    wk.sets += sets;
+    wk.setsAt.push({ sets: wk.sets, at });
+    if (wk.n === goal) wk.reachedAt = at;
+    if (w.templateId) wk.tpls.add(w.templateId);
+    if (tplIds.length >= 2 && tplIds.every((id) => wk.tpls.has(id))) bump('fullProgram', 1, at);
+  }
+
+  // Matdagboken
+  const pGoal = proteinGoal();
+  const kGoal = state.settings.kcalGoal;
+  const today = todayKey();
+  const byDay = new Map();
+  for (const x of state.foodlog) {
+    if (x.date > today) continue;
+    if (!byDay.has(x.date)) byDay.set(x.date, []);
+    byDay.get(x.date).push(x);
+  }
+  let foodDays = 0;
+  let pStreak = 0;
+  let prevDay = null;
+  for (const date of [...byDay.keys()].sort()) {
+    const list = byDay.get(date).sort((a, b) => a.at - b.at);
+    const t = dayTotals(list);
+    const at = list[list.length - 1].at;
+    const wk = weekOf(dateFromKey(date));
+    wk.food.push({ date, at });
+    foodDays++;
+    bump('foodDays', foodDays, at);
+    const metP = pGoal && t.protein >= pGoal;
+    if (metP) {
+      add(`fp:${date}`, at, PTS.protein, '🥩', 'Proteinmålet nått', `${fmtInt(t.protein)} g protein ${fmtDayKey(date).toLowerCase()}`);
+      wk.protein.push({ date, at });
+      pStreak = prevDay && shiftDay(prevDay, 1) === date ? pStreak + 1 : 1;
+      prevDay = date;
+      bump('proteinStreak', pStreak, at);
+    } else {
+      pStreak = 0;
+      prevDay = null;
+    }
+    if (kGoal && t.kcal >= kGoal * 0.9) {
+      add(`fk:${date}`, at, PTS.kcal, '🍽️', 'Kalorimålet nått', `${fmtInt(t.kcal)} kcal ${fmtDayKey(date).toLowerCase()}`);
+    }
+  }
+
+  const own = [...state.recipes].sort((a, b) => a.createdAt - b.createdAt);
+  if (own.length) bump('ownRecipes', 1, own[0].createdAt);
+
+  // Veckobonus och veckor i rad
+  const thisWeek = startOfWeek(Date.now());
+  weekOf(thisWeek); // så att veckans utmaningar alltid finns
+  let streak = 0;
+  let prevMet = null;
+  let lastMet = null;
+  for (const wk of [...weeks.values()].sort((a, b) => a.ws - b.ws)) {
+    if (wk.reachedAt == null) continue;
+    streak = prevMet != null && weekIndex(wk.ws) - weekIndex(prevMet) === 1 ? streak + 1 : 1;
+    prevMet = wk.ws;
+    lastMet = wk.ws;
+    const extra = Math.min(PTS.streakMax, PTS.streakStep * (streak - 1));
+    add(`wk:${toDateInput(wk.ws)}`, wk.reachedAt, PTS.week + extra, '📅', 'Veckomålet nått',
+      streak > 1 ? `${goal} pass · ${streak} veckor i rad 🔥` : `${plural(goal, 'pass', 'pass')} den veckan`);
+    bump('streak', streak, wk.reachedAt);
+  }
+  const lastWeek = thisWeek - 7 * DAY_MS;
+  const streakAlive = lastMet != null && (weekIndex(lastMet) === weekIndex(thisWeek) || weekIndex(lastMet) === weekIndex(lastWeek));
+  const currentStreak = streakAlive ? streak : 0;
+
+  // Veckans utmaningar (räknas för alla veckor man varit aktiv)
+  const prevSets = [];
+  let current = null;
+  for (const wk of [...weeks.values()].sort((a, b) => a.ws - b.ws)) {
+    const list = challengesFor(wk, prevSets, pGoal);
+    for (const c of list) {
+      if (c.doneAt != null) add(`ch:${toDateInput(wk.ws)}:${c.id}`, c.doneAt, c.pts, '🎯', `Veckans utmaning: ${c.title}`, c.desc);
+    }
+    if (wk.ws === thisWeek) current = list;
+    if (wk.n) prevSets.push(wk.sets);
+  }
+
+  // Medaljer
+  const badges = BADGES.map((b) => ({ ...b, at: badgeAt[b.id] ?? null, value: Math.min(value[b.metric], b.goal) }));
+  for (const b of badges) {
+    if (b.at != null) add(`b:${b.id}`, b.at, b.pts, b.icon, `Medalj: ${b.name}`, b.desc);
+  }
+
+  events.sort((a, b) => b.at - a.at);
+  const total = events.reduce((sum, e) => sum + e.pts, 0);
+  const spent = state.rewards.purchases.reduce((sum, p) => sum + p.cost, 0);
+  const wkNow = weeks.get(thisWeek);
+  const lastWeekMet = lastMet != null && weekIndex(lastMet) === weekIndex(lastWeek);
+  const nextStreak = wkNow.reachedAt != null ? currentStreak : (lastWeekMet ? streak + 1 : 1);
+  return {
+    events,
+    total,
+    spent,
+    balance: Math.max(0, total - spent),
+    level: levelFor(total),
+    badges,
+    streak: currentStreak,
+    week: { n: wkNow.n, goal, met: wkNow.reachedAt != null, nextStreak, bonus: PTS.week + Math.min(PTS.streakMax, PTS.streakStep * (nextStreak - 1)) },
+    challenges: current || [],
+    prs: value.prs
+  };
+}
+
+function challengesFor(wk, prevSets, pGoal) {
+  const out = [];
+  // 1. Slå personbästa i en övning du gjort förut (byts varje vecka)
+  const known = [...wk.known].filter((id) => exById(id) && !exById(id).archived).sort();
+  if (known.length) {
+    const ex = known[weekIndex(wk.ws) % known.length];
+    const hit = wk.prs.find((p) => p.ex === ex);
+    out.push({ id: 'pb', icon: '🏆', title: `Slå personbästa i ${exName(ex)}`, desc: 'Tyngre vikt eller fler reps på din tyngsta vikt.', pts: 100, progress: hit ? 1 : 0, target: 1, doneAt: hit ? hit.at : null });
+  } else {
+    const first = wk.setsAt.length ? wk.setsAt[0].at : null;
+    out.push({ id: 'pb', icon: '🏆', title: 'Logga ditt första pass', desc: 'Sedan får du en ny personbästa-utmaning varje vecka.', pts: 100, progress: first ? 1 : 0, target: 1, doneAt: first });
+  }
+  // 2. Antal set: minst ditt snitt de senaste fyra veckorna (avrundat uppåt till jämna 5)
+  const recent = prevSets.slice(-4);
+  const avg = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
+  const target = Math.min(150, Math.max(30, Math.ceil(avg / 5) * 5));
+  const hitSets = wk.setsAt.find((x) => x.sets >= target);
+  out.push({ id: 'set', icon: '💪', title: `Gör ${target} set den här veckan`, desc: recent.length ? 'Minst lika mycket som ditt snitt de senaste veckorna.' : 'Räkna alla avbockade set.', pts: 75, progress: Math.min(wk.sets, target), target, doneAt: hitSets ? hitSets.at : null });
+  // 3. Mat
+  if (pGoal) {
+    const days = [...wk.protein].sort((a, b) => a.at - b.at);
+    out.push({ id: 'protein', icon: '🥩', title: 'Nå proteinmålet 4 dagar', desc: `Minst ${pGoal} g protein per dag i matdagboken.`, pts: 75, progress: Math.min(days.length, 4), target: 4, doneAt: days.length >= 4 ? days[3].at : null });
+  } else {
+    const days = [...wk.food].sort((a, b) => a.at - b.at);
+    out.push({ id: 'mat', icon: '🥗', title: 'Logga mat 3 dagar', desc: 'Tryck ”Ät” på det du äter.', pts: 50, progress: Math.min(days.length, 3), target: 3, doneAt: days.length >= 3 ? days[2].at : null });
+  }
+  return out;
+}
+
+// Kör en ändring och visa vad den gav för poäng
+function withRewards(fn) {
+  const before = computeRewards();
+  const result = fn();
+  const after = computeRewards();
+  const keys = new Set(before.events.map((e) => e.key));
+  const gained = after.events.filter((e) => !keys.has(e.key));
+  return { result, before, after, gained, points: gained.reduce((s, e) => s + e.pts, 0) };
+}
+
+function announceGain(r) {
+  if (!r.points) return;
+  const best = [...r.gained].sort((a, b) => b.pts - a.pts)[0];
+  toast(`+${fmtInt(r.points)} poäng · ${best.text} ${best.icon}`);
+  if (r.after.level.level > r.before.level.level) {
+    pendingReward = { gained: r.gained, before: r.before, after: r.after, title: 'Ny nivå!' };
+    render();
+  } else {
+    celebrate({ small: true });
+  }
+}
+
+/* ---------- Färgtema och firande ---------- */
+
+function applyTheme() {
+  const t = equipped('theme');
+  if (t.id === 'standard') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = t.id;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', t.bg);
+  document.documentElement.style.colorScheme = t.dark ? 'dark' : 'light';
+}
+
+function celebrate({ fx = equipped('fx'), small = false } = {}) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const layer = document.createElement('div');
+  layer.className = 'fx-layer';
+  layer.setAttribute('aria-hidden', 'true');
+  const count = small ? 26 : 70;
+  const colors = ['var(--blue)', 'var(--sky)', 'var(--sky-soft-2)', '#ffc83d', '#ff7a90'];
+  let html = '';
+  for (let i = 0; i < count; i++) {
+    const char = fx.chars ? fx.chars[i % fx.chars.length] : '';
+    const style = [
+      `left:${fx.burst ? 50 : Math.random() * 100}%`,
+      `animation-delay:${(Math.random() * (small ? 0.25 : 0.7)).toFixed(2)}s`,
+      `animation-duration:${(1.6 + Math.random() * 1.4).toFixed(2)}s`,
+      `--dx:${Math.round((Math.random() - 0.5) * 90)}vw`,
+      `--dy:${Math.round(-20 - Math.random() * 55)}vh`,
+      `--rot:${Math.round((Math.random() - 0.5) * 900)}deg`,
+      char ? `font-size:${Math.round(18 + Math.random() * 16)}px` : `background:${colors[i % colors.length]}`
+    ].join(';');
+    html += `<span class="${char ? 'fx-emoji' : 'fx-bit'}${fx.burst ? ' burst' : ''}" style="${style}">${char}</span>`;
+  }
+  layer.innerHTML = html;
+  document.body.appendChild(layer);
+  setTimeout(() => layer.remove(), 3600);
+}
+
+// Belöningen visas efter att sidan ritats om (t.ex. när ett pass avslutats)
+let pendingReward = null;
+
+function showRewardSheet({ gained, before, after, title }) {
+  const sum = gained.reduce((s, e) => s + e.pts, 0);
+  const levelUp = after.level.level > before.level.level;
+  const lv = after.level;
+  const pct = Math.min(100, ((after.total - lv.start) / (lv.next - lv.start)) * 100);
+  const list = [...gained].sort((a, b) => (b.pr === true) - (a.pr === true) || b.pts - a.pts);
+  openSheet(`
+    <div class="reward-sheet">
+      <div class="reward-avatar">${avatarIcon()}</div>
+      <h2 class="sheet-title" style="text-align:center">${esc(title || 'Snyggt jobbat!')}</h2>
+      <div class="reward-big">+${fmtInt(sum)}</div>
+      <div class="reward-unit">poäng</div>
+      ${levelUp ? `<div class="levelup">🎉 Ny nivå: <b>Nivå ${lv.level} · ${esc(lv.title)}</b></div>` : ''}
+      <ul class="event-list">
+        ${list.map((e) => `<li><span class="ev-icon">${e.icon}</span><span class="ev-text"><b>${esc(e.text)}</b>${e.sub ? `<small>${esc(e.sub)}</small>` : ''}</span><span class="ev-pts">+${fmtInt(e.pts)}</span></li>`).join('')}
+      </ul>
+      <div class="level-line"><span>Nivå ${lv.level} · ${esc(lv.title)}</span><span>${fmtInt(after.total - lv.start)} / ${fmtInt(lv.next - lv.start)}</span></div>
+      <div class="progress-line"><div style="width:${pct}%"></div></div>
+      <p class="muted small" style="text-align:center;margin-top:10px">Du har ${fmtInt(after.balance)} poäng att handla för i butiken.</p>
+      <div class="sheet-actions stack">
+        <button class="btn btn-primary btn-lg" data-sheet-close>Fortsätt</button>
+        <a class="btn btn-secondary btn-lg" href="#/poang">Till poängen</a>
+      </div>
+    </div>`);
+  celebrate();
 }
 
 /* =================================================================
@@ -1133,6 +1671,8 @@ function render() {
       else viewRecipe(view, r);
     } else if (p1 === 'nytt') {
       viewRecipeEditor(view, null);
+    } else if (p1 === 'dag') {
+      viewDiary(view, p2);
     } else if (p1 === 'plan') {
       viewPlan(view);
     } else if (p1 === 'inkop') {
@@ -1140,6 +1680,11 @@ function render() {
     } else {
       viewRecipes(view);
     }
+  } else if (p0 === 'poang') {
+    tab = 'points';
+    if (p1 === 'medaljer') viewBadges(view);
+    else if (p1 === 'butik') viewShop(view);
+    else viewPoints(view);
   } else if (p0 === 'mer') {
     tab = 'more';
     viewMore(view);
@@ -1151,6 +1696,15 @@ function render() {
   if (routeKey !== lastRouteKey) window.scrollTo(0, 0);
   lastRouteKey = routeKey;
   renderRestBar();
+  if (p0 !== 'workout') {
+    const dot = $('#points-dot');
+    if (dot) dot.hidden = tab === 'points' || !unseenBadgeCount();
+  }
+  if (pendingReward) {
+    const r = pendingReward;
+    pendingReward = null;
+    showRewardSheet(r);
+  }
 }
 
 const rerender = () => render();
@@ -1173,6 +1727,7 @@ function viewTrain(el) {
   const doneDays = new Set(thisWeek.map((w) => Math.round((startOfDay(w.startedAt) - weekStart) / DAY_MS)));
   const todayIdx = Math.round((startOfDay(now) - weekStart) / DAY_MS);
   const showOnboarding = !state.meta.onboarded && !state.templates.length && !state.workouts.length;
+  const rw = showOnboarding ? null : computeRewards();
 
   let html = `
     <header class="page-head">
@@ -1195,14 +1750,18 @@ function viewTrain(el) {
   } else {
     html += `
       <section class="hero">
+        <a class="level-pill" href="#/poang" aria-label="Dina poäng">
+          <span class="lp-av">${avatarIcon()}</span><span>Nivå ${rw.level.level}</span><b>⚡ ${fmtInt(rw.balance)}</b>
+        </a>
         <div class="hero-label">Denna vecka</div>
-        <div class="hero-count">${thisWeek.length} <span>pass</span></div>
+        <div class="hero-count">${thisWeek.length} <span>av ${plural(state.settings.weeklyGoal, 'pass', 'pass')}</span></div>
         <div class="week">
           ${WEEK_DAYS.map((d, i) => `
             <div class="week-day${i === todayIdx ? ' today' : ''}">
               <div class="week-dot${doneDays.has(i) ? ' done' : ''}">${doneDays.has(i) ? CHECK_SVG : ''}</div>${d}
             </div>`).join('')}
         </div>
+        <div class="hero-goal">${esc(weekGoalText(rw))}</div>
         ${!active && next ? `<button class="btn btn-primary btn-block btn-lg" data-action="start-template" data-id="${esc(next.id)}">Starta ${esc(next.name)}</button>` : ''}
       </section>`;
   }
@@ -1435,6 +1994,43 @@ function startWorkout(tpl) {
   location.hash = '#/workout';
 }
 
+// Personbästa direkt när setet bockas av (en gång per övning och pass)
+const livePRs = new Set();
+
+function bestBefore(exerciseId, excludeId) {
+  let best = null;
+  for (const w of state.workouts) {
+    if (!w.finishedAt || w.id === excludeId) continue;
+    for (const e of w.exercises) {
+      if (e.exerciseId !== exerciseId) continue;
+      for (const s of e.sets) {
+        if (!s.done) continue;
+        const wt = s.weight || 0;
+        if (!best || wt > best.w) best = { w: wt, reps: s.reps || 0 };
+        else if (wt === best.w && (s.reps || 0) > best.reps) best.reps = s.reps || 0;
+      }
+    }
+  }
+  return best;
+}
+
+function checkLivePR(w, i, set) {
+  const entry = w.exercises[i];
+  const key = w.id + ':' + entry.exerciseId;
+  if (livePRs.has(key)) return;
+  const best = bestBefore(entry.exerciseId, w.id);
+  if (!best) return;
+  const wt = set.weight || 0;
+  const heavier = wt > best.w;
+  if (!heavier && !(wt === best.w && (set.reps || 0) > best.reps)) return;
+  livePRs.add(key);
+  toast(heavier
+    ? `🏆 Nytt personbästa! ${fmtNum(wt)} kg i ${exName(entry.exerciseId)} (+${PTS.prWeight})`
+    : `🏆 Personbästa! ${set.reps} reps på ${fmtNum(wt)} kg (+${PTS.prReps})`);
+  celebrate({ small: true });
+  if (navigator.vibrate) navigator.vibrate([30, 40, 30]);
+}
+
 function finalizeWorkout(w) {
   w.exercises = w.exercises
     .map((e) => ({ ...e, sets: doneSets(e) }))
@@ -1546,6 +2142,9 @@ function fmtSet(s) {
 function viewHistoryDetail(el, w) {
   const st = workoutStats(w);
   const entries = w.exercises.filter((e) => e.sets.some((s) => s.done));
+  const evs = computeRewards().events.filter((e) => e.wid === w.id);
+  const pts = evs.reduce((sum, e) => sum + e.pts, 0);
+  const prs = evs.filter((e) => e.pr);
   el.innerHTML = `
     <header class="topbar">
       <a class="icon-btn" href="#/historik" aria-label="Tillbaka">‹</a>
@@ -1559,6 +2158,11 @@ function viewHistoryDetail(el, w) {
       <div class="stat"><b>${st.sets}</b><span>Set</span></div>
       <div class="stat"><b>${fmtInt(st.volume)}</b><span>kg volym</span></div>
     </div>
+    ${pts ? `
+      <a class="card points-card" href="#/poang">
+        <div class="pc-top"><b>⚡ +${fmtInt(pts)} poäng</b><span class="chevron" aria-hidden="true">›</span></div>
+        ${prs.map((e) => `<div class="pc-pr">🏆 ${esc(e.text.replace('Personbästa: ', ''))} – ${esc(e.sub)}</div>`).join('')}
+      </a>` : ''}
     ${entries.map((e) => `
       <section class="card">
         <h2>${esc(exName(e.exerciseId))}</h2>
@@ -1727,50 +2331,48 @@ const detailPortions = {};
 
 const foodTabs = (active) => segmented([
   ['recept', 'Recept', '#/mat'],
+  ['dag', 'Dagbok', '#/mat/dag'],
   ['plan', 'Veckoplan', '#/mat/plan'],
-  ['inkop', 'Inköpslista', '#/mat/inkop']
+  ['inkop', 'Inköp', '#/mat/inkop']
 ], active);
 
-function sortRecipes(list) {
+const proteinOf = (r) => (r.nutrition && r.nutrition.protein != null ? r.nutrition.protein : null);
+// Protein per krona – bra mått när man vill bygga muskler billigt
+const proteinPerKr = (r) => (proteinOf(r) != null && r.cost ? proteinOf(r) / r.cost : null);
+
+function sortRecipes(list, mode = 'standard') {
   const catOrder = (c) => CATEGORIES.findIndex(([k]) => k === c);
-  return [...list].sort((a, b) =>
-    catOrder(a.category) - catOrder(b.category) ||
-    (((b.nutrition && b.nutrition.protein) ?? -1) - ((a.nutrition && a.nutrition.protein) ?? -1)) ||
-    a.name.localeCompare(b.name, 'sv'));
+  const byName = (a, b) => a.name.localeCompare(b.name, 'sv');
+  // Saknade värden hamnar sist
+  const asc = (f) => (a, b) => (f(a) == null) - (f(b) == null) || (f(a) ?? 0) - (f(b) ?? 0) || byName(a, b);
+  const desc = (f) => (a, b) => (f(a) == null) - (f(b) == null) || (f(b) ?? 0) - (f(a) ?? 0) || byName(a, b);
+  const cmp = {
+    pris: asc((r) => r.cost),
+    pkr: desc(proteinPerKr),
+    protein: desc(proteinOf),
+    tid: asc((r) => r.time)
+  }[mode] || ((a, b) => catOrder(a.category) - catOrder(b.category) || desc(proteinOf)(a, b));
+  return [...list].sort(cmp);
 }
 
 const nv = (x, unit = '') => (x == null ? '–' : fmtInt(x) + unit);
 
-function macrosHtml(n) {
-  if (!n) return '<div class="macros"><span class="macro">Näringsvärden ej angivna</span></div>';
+function macrosHtml(n, cost = null) {
+  const costHtml = cost != null ? `<span class="macro cost"><b>${fmtInt(cost)} kr</b>/port.</span>` : '';
+  if (!n) return `<div class="macros">${costHtml}<span class="macro">Näringsvärden ej angivna</span></div>`;
   return `
     <div class="macros">
       <span class="macro protein"><b>${nv(n.protein, ' g')}</b> protein</span>
       <span class="macro"><b>${nv(n.kcal)}</b> kcal</span>
       <span class="macro"><b>${nv(n.carbs, ' g')}</b> kh</span>
       <span class="macro"><b>${nv(n.fat, ' g')}</b> fett</span>
-    </div>`;
-}
-
-function goalCard() {
-  const goal = proteinGoal();
-  if (!goal) {
-    return `
-      <div class="card goal-card">
-        <div class="grow"><b>Dina mål</b><div class="small muted">Ange din vikt så ser du hur mycket av ditt proteinbehov varje recept täcker.</div></div>
-        <button class="btn btn-secondary btn-sm" data-action="edit-goals">Ange</button>
-      </div>`;
-  }
-  return `
-    <div class="card goal-card">
-      <div class="grow"><div class="small muted">Ditt dagsmål</div><b>${goal} g protein</b>${state.settings.kcalGoal ? ` · <b>${fmtInt(state.settings.kcalGoal)} kcal</b>` : ''}</div>
-      <button class="btn btn-secondary btn-sm" data-action="edit-goals">Ändra</button>
+      ${costHtml}
     </div>`;
 }
 
 function filteredRecipes() {
   const q = lower(recipeQuery);
-  return sortRecipes(allRecipes()).filter((r) => {
+  return sortRecipes(allRecipes(), state.settings.recipeSort).filter((r) => {
     if (recipeFilter === 'fav' && !isFavorite(r.id)) return false;
     if (recipeFilter === 'egna' && r.builtin) return false;
     if (CATEGORY_LABEL[recipeFilter] && r.category !== recipeFilter) return false;
@@ -1788,13 +2390,17 @@ function recipeCard(r) {
     ...r.tags.map((t) => `<span class="chip">${esc(TAGS[t])}</span>`),
     !r.builtin ? '<span class="chip">Eget</span>' : ''
   ].filter(Boolean);
+  const ppk = proteinPerKr(r);
   return `
-    <a class="card recipe-card" href="#/mat/recept/${encodeURIComponent(r.id)}">
-      <div class="r-top"><div class="r-name">${esc(r.name)}</div>${isFavorite(r.id) ? '<span class="heart" aria-label="Favorit">♥</span>' : ''}</div>
-      <div class="r-meta">${esc(CATEGORY_LABEL[r.category])}${r.time ? ` · ${r.time} min` : ''} · ${plural(r.servings, 'portion', 'portioner')}</div>
-      ${macrosHtml(r.nutrition)}
+    <div class="card recipe-card" data-action="open-recipe" data-id="${esc(r.id)}" role="link" tabindex="0">
+      <div class="r-top">
+        <div class="r-name">${esc(r.name)}${isFavorite(r.id) ? ' <span class="heart" aria-label="Favorit">♥</span>' : ''}</div>
+        <button class="eat-btn" data-action="eat" data-id="${esc(r.id)}" aria-label="Ät idag: ${esc(r.name)}">+ Ät</button>
+      </div>
+      <div class="r-meta">${esc(CATEGORY_LABEL[r.category])}${r.time ? ` · ${r.time} min` : ''} · ${plural(r.servings, 'portion', 'portioner')}${state.settings.recipeSort === 'pkr' && ppk ? ` · <b>${fmtNum(Math.round(ppk * 10) / 10)} g protein/kr</b>` : ''}</div>
+      ${macrosHtml(r.nutrition, r.cost)}
       ${chips.length ? `<div class="r-tags">${chips.join('')}</div>` : ''}
-    </a>`;
+    </div>`;
 }
 
 function recipeListHtml() {
@@ -1812,15 +2418,18 @@ function viewRecipes(el) {
   el.innerHTML = `
     <header class="page-head"><h1>Mat</h1><div class="head-stat">Recept för muskeluppbyggnad</div></header>
     ${foodTabs('recept')}
-    ${goalCard()}
+    ${dayCard(todayKey(), { link: true })}
     <input class="input" type="search" placeholder="Sök recept eller ingrediens…" data-input="recipe-search"
            value="${esc(recipeQuery)}" autocomplete="off" enterkeyhint="search" style="margin-bottom:10px">
+    <label class="sort-row"><span>Sortera</span>
+      <select data-change="recipe-sort">${RECIPE_SORTS.map(([k, label]) => `<option value="${k}"${state.settings.recipeSort === k ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>
+    </label>
     <div class="chips-row">
       ${filters.map(([k, label]) => `<button class="filter-chip${recipeFilter === k ? ' active' : ''}" data-action="recipe-filter" data-f="${k}">${esc(label)}</button>`).join('')}
     </div>
     <div id="recipe-list">${recipeListHtml()}</div>
     <a class="btn btn-secondary btn-block btn-lg" href="#/mat/nytt">+ Skapa eget recept</a>
-    ${safeFrom ? `<p class="muted small" style="text-align:center;margin-top:14px">${esc(safeFrom)} Näringsvärdena är ungefärliga och gäller per portion.</p>` : ''}`;
+    <p class="muted small" style="text-align:center;margin-top:14px">${esc(safeFrom)} Näringsvärden och priser är ungefärliga och gäller per portion. Priserna är uppskattade efter lågpriskedjor (t.ex. Willys och Lidl).</p>`;
 }
 
 function viewRecipe(el, r) {
@@ -1855,6 +2464,7 @@ function viewRecipe(el, r) {
         <div class="stat"><b>${nv(n.fat, ' g')}</b><span>Fett</span></div>
       </div>
       <p class="muted small" style="margin:-2px 4px 14px">Per portion, ungefärligt. ${esc(goalText)}</p>` : '<p class="muted small">Näringsvärden är inte angivna för det här receptet.</p>'}
+    ${r.cost != null ? `<div class="card cost-card"><span>💰 Ca <b>${fmtInt(r.cost)} kr</b> per portion</span><span class="muted">${fmtInt(r.cost * p)} kr för ${p} port.</span></div>` : ''}
     ${r.tags.length ? `<div class="r-tags" style="display:flex;gap:6px;flex-wrap:wrap;margin:0 2px 12px">${r.tags.map((t) => `<span class="chip">${esc(TAGS[t])}</span>`).join('')}</div>` : ''}
     <section class="card">
       <div class="portion-row">
@@ -1871,9 +2481,10 @@ function viewRecipe(el, r) {
       </ul>` : '<p class="muted">Inga ingredienser angivna.</p>'}
     </section>
     ${r.steps.length ? `<section class="card"><h2>Gör så här</h2><ol class="steps-list">${r.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></section>` : ''}
+    <button class="btn btn-primary btn-block btn-lg" data-action="eat" data-id="${esc(r.id)}">🍽️ Ät idag</button>
     ${inPlan
-      ? `<a class="btn btn-secondary btn-block btn-lg" href="#/mat/plan">✓ I veckoplanen (${plural(inPlan.portions, 'portion', 'portioner')})</a>`
-      : `<button class="btn btn-primary btn-block btn-lg" data-action="plan-add" data-id="${esc(r.id)}">Lägg i veckoplanen (${plural(p, 'portion', 'portioner')})</button>`}
+      ? `<a class="btn btn-secondary btn-block" href="#/mat/plan">✓ I veckoplanen (${plural(inPlan.portions, 'portion', 'portioner')})</a>`
+      : `<button class="btn btn-secondary btn-block" data-action="plan-add" data-id="${esc(r.id)}">Lägg i veckoplanen (${plural(p, 'portion', 'portioner')})</button>`}
     ${r.builtin
       ? `<button class="btn btn-outline btn-block" data-action="recipe-copy" data-id="${esc(r.id)}">Kopiera och gör egen version</button>`
       : `<a class="btn btn-outline btn-block" href="#/mat/recept/${encodeURIComponent(r.id)}/redigera">Redigera receptet</a>
@@ -1882,7 +2493,7 @@ function viewRecipe(el, r) {
 
 function viewRecipeEditor(el, r) {
   const isNew = !r;
-  const v = r || { name: '', category: 'middag', servings: 4, time: null, tags: [], ingredients: [], steps: [], nutrition: null };
+  const v = r || { name: '', category: 'middag', servings: 4, time: null, tags: [], ingredients: [], steps: [], nutrition: null, cost: null };
   const n = v.nutrition || {};
   el.innerHTML = `
     <header class="topbar">
@@ -1901,9 +2512,14 @@ function viewRecipeEditor(el, r) {
           <input name="time" inputmode="numeric" value="${v.time ?? ''}" autocomplete="off" placeholder="30">
         </label>
       </div>
-      <label class="field"><span>Antal portioner</span>
-        <input name="servings" inputmode="numeric" value="${v.servings}" autocomplete="off">
-      </label>
+      <div class="grid-2">
+        <label class="field"><span>Antal portioner</span>
+          <input name="servings" inputmode="numeric" value="${v.servings}" autocomplete="off">
+        </label>
+        <label class="field"><span>Kostnad kr/portion</span>
+          <input name="cost" inputmode="decimal" value="${v.cost != null ? fmtNum(v.cost) : ''}" autocomplete="off" placeholder="valfritt">
+        </label>
+      </div>
       <label class="field"><span>Ingredienser – en per rad</span>
         <textarea name="ingredients" rows="7" placeholder="500 g kycklingfilé&#10;3 dl ris&#10;1 gul lök&#10;2 msk olivolja&#10;salt och peppar">${esc(v.ingredients.map(ingredientToLine).join('\n'))}</textarea>
         <span class="hint">Skriv mängd, enhet och vara, t.ex. ”2 dl mjölk”. Då hamnar de rätt i inköpslistan.</span>
@@ -1924,6 +2540,18 @@ function viewRecipeEditor(el, r) {
     </form>`;
 }
 
+function planCost() {
+  let sum = 0;
+  let known = 0;
+  let missing = 0;
+  for (const p of state.food.plan) {
+    const r = recipeById(p.recipeId);
+    if (!r) continue;
+    if (r.cost != null) { sum += r.cost * p.portions; known++; } else missing++;
+  }
+  return { sum, known, missing };
+}
+
 function viewPlan(el) {
   const items = state.food.plan.map((p) => ({ p, r: recipeById(p.recipeId) })).filter((x) => x.r);
   let totalPortions = 0;
@@ -1936,21 +2564,22 @@ function viewPlan(el) {
       kcal += (r.nutrition.kcal || 0) * p.portions;
     }
   }
+  const cost = planCost();
   const shopCount = buildShoppingList().length;
   el.innerHTML = `
     <header class="page-head"><h1>Mat</h1><div class="head-stat">Veckans matlådor & måltider</div></header>
     ${foodTabs('plan')}
     ${items.length ? `
       <div class="stats">
-        <div class="stat"><b>${plural(items.length, 'recept', 'recept')}</b><span>i planen</span></div>
         <div class="stat"><b>${totalPortions}</b><span>portioner</span></div>
         <div class="stat"><b>${fmtInt(protein)} g</b><span>protein totalt</span></div>
+        <div class="stat"><b>${cost.known ? '~' + fmtInt(cost.sum) + ' kr' : '–'}</b><span>${cost.known && totalPortions ? `ca ${fmtInt(cost.sum / totalPortions)} kr/port.` : 'kostnad'}</span></div>
       </div>
       ${items.map(({ p, r }) => `
         <div class="card plan-item">
           <div class="grow">
             <a class="p-name" href="#/mat/recept/${encodeURIComponent(r.id)}">${esc(r.name)}</a>
-            <div class="p-sub">${r.nutrition ? `${nv(r.nutrition.protein, ' g')} protein · ${nv(r.nutrition.kcal)} kcal / portion` : esc(CATEGORY_LABEL[r.category])}</div>
+            <div class="p-sub">${r.nutrition ? `${nv(r.nutrition.protein, ' g')} protein · ${nv(r.nutrition.kcal)} kcal` : esc(CATEGORY_LABEL[r.category])}${r.cost != null ? ` · ${fmtInt(r.cost)} kr` : ''} / portion</div>
             ${avoidedIn(r).length ? `<div class="p-sub" style="color:var(--danger)">⚠ Innehåller ${esc(avoidedIn(r).join(', '))}</div>` : ''}
           </div>
           <div class="stepper">
@@ -1960,7 +2589,7 @@ function viewPlan(el) {
           </div>
           <button class="icon-btn" data-action="plan-remove" data-id="${esc(p.id)}" aria-label="Ta bort ur planen">×</button>
         </div>`).join('')}
-      <p class="muted small" style="margin:2px 4px 0">Totalt ca ${fmtInt(kcal)} kcal. Siffran vid varje recept är antal portioner du vill laga.</p>
+      <p class="muted small" style="margin:2px 4px 0">${plural(items.length, 'recept', 'recept')}, totalt ca ${fmtInt(kcal)} kcal. Siffran vid varje recept är antal portioner du vill laga.${cost.missing ? ' Egna recept utan pris räknas inte in i kostnaden.' : ''}</p>
       <button class="btn btn-outline btn-block" data-action="plan-pick">+ Lägg till recept</button>
       <a class="btn btn-primary btn-block btn-lg" href="#/mat/inkop">Visa inköpslistan (${plural(shopCount, 'vara', 'varor')})</a>
       <button class="btn btn-ghost-danger btn-block" data-action="plan-clear">Ny vecka – töm planen</button>`
@@ -1991,7 +2620,7 @@ function viewShopping(el) {
     </form>
     ${items.length ? `
       <div class="card">
-        <div class="kv" style="padding:0"><span><b>${checked}</b> av ${plural(items.length, 'vara', 'varor')} klara</span></div>
+        <div class="kv" style="padding:0"><span><b>${checked}</b> av ${plural(items.length, 'vara', 'varor')} klara</span>${planCost().known ? `<span class="muted">ca ${fmtInt(planCost().sum)} kr</span>` : ''}</div>
         <div class="progress-line"><div style="width:${items.length ? (checked / items.length) * 100 : 0}%"></div></div>
         <div class="grid-2" style="margin-top:10px">
           <button class="btn btn-secondary btn-sm" data-action="shop-share">Dela listan</button>
@@ -2023,6 +2652,384 @@ function viewShopping(el) {
 }
 
 /* =================================================================
+   Vy: Matdagbok
+   ================================================================= */
+
+function macroBar(label, val, goal, unit) {
+  const met = goal && val >= goal;
+  const pct = goal ? Math.min(100, (val / goal) * 100) : 0;
+  return `
+    <div class="mbar${met ? ' met' : ''}">
+      <div class="mbar-top"><span>${label}</span><span><b>${fmtInt(val)}</b>${goal ? ` / ${fmtInt(goal)}` : ''} ${unit}${met ? ' ✓' : ''}</span></div>
+      ${goal ? `<div class="progress-line"><div style="width:${pct}%"></div></div>` : ''}
+    </div>`;
+}
+
+function dayCard(key, { link = false, title = null } = {}) {
+  const t = dayTotals(foodlogFor(key));
+  const pGoal = proteinGoal();
+  const kGoal = state.settings.kcalGoal;
+  const missing = !pGoal ? 'Ange din vikt så får du ett proteinmål.' : !kGoal ? 'Ange ett kalorimål så ser du hur mycket du har kvar.' : '';
+  return `
+    <section class="card day-card">
+      <div class="day-head">
+        <b>${title ? esc(title) : key === todayKey() ? 'Idag' : esc(fmtDayKey(key))}</b>
+        ${link ? '<a href="#/mat/dag">Matdagbok ›</a>' : '<button class="link-btn" data-action="edit-goals">Ändra mål</button>'}
+      </div>
+      ${macroBar('Kalorier', t.kcal, kGoal, 'kcal')}
+      ${macroBar('Protein', t.protein, pGoal, 'g')}
+      <div class="day-mini">
+        <span><b>${fmtInt(t.carbs)} g</b> kolhydrater</span>
+        <span><b>${fmtInt(t.fat)} g</b> fett</span>
+        <span><b>${fmtInt(t.cost)} kr</b> mat</span>
+      </div>
+      ${missing ? `<p class="muted small" style="margin:8px 0 0">${missing} <button class="link-btn" data-action="edit-goals">Ange mål</button></p>` : ''}
+    </section>`;
+}
+
+function foodRow(x) {
+  const parts = [fmtPortions(x.portions)];
+  if (x.per.protein != null) parts.push(`${fmtInt(x.per.protein * x.portions)} g protein`);
+  if (x.per.kcal != null) parts.push(`${fmtInt(x.per.kcal * x.portions)} kcal`);
+  return `
+    <div class="food-row">
+      <button class="food-main" data-action="diary-edit" data-id="${esc(x.id)}">
+        <span class="f-name">${esc(x.name)}</span>
+        <span class="f-sub">${esc(parts.join(' · '))}</span>
+      </button>
+      <button class="icon-btn" data-action="diary-remove" data-id="${esc(x.id)}" aria-label="Ta bort ${esc(x.name)}">×</button>
+    </div>`;
+}
+
+function diaryHistoryHtml(current) {
+  const today = todayKey();
+  const days = [...new Set(state.foodlog.map((x) => x.date))].filter((d) => d <= today).sort().reverse();
+  if (!days.length) return '';
+  const pGoal = proteinGoal();
+  const kGoal = state.settings.kcalGoal;
+  const totals = days.map((d) => ({ d, t: dayTotals(foodlogFor(d)) }));
+  const last7 = totals.filter((x) => x.d !== today).slice(0, 7);
+  const avg = (k) => last7.reduce((s, x) => s + x.t[k], 0) / (last7.length || 1);
+  return `
+    <h2 class="section-title">Mathistorik</h2>
+    ${last7.length ? `<p class="muted small" style="margin:-4px 4px 10px">Snitt de ${plural(last7.length, 'senaste loggade dagen', 'senaste loggade dagarna')} (utom idag): <b>${fmtInt(avg('kcal'))} kcal</b> · <b>${fmtInt(avg('protein'))} g protein</b> · ${fmtInt(avg('cost'))} kr</p>` : ''}
+    <div class="card list-card">
+      ${totals.slice(0, 30).map(({ d, t }) => `
+        <a class="day-row${d === current ? ' current' : ''}" href="#/mat/dag/${d}">
+          <span class="d-date">${esc(fmtDayKey(d))}</span>
+          <span class="d-val">${fmtInt(t.kcal)} kcal${kGoal && t.kcal >= kGoal * 0.9 ? ' ✓' : ''} · ${fmtInt(t.protein)} g protein${pGoal && t.protein >= pGoal ? ' ✓' : ''}</span>
+        </a>`).join('')}
+    </div>`;
+}
+
+function viewDiary(el, key) {
+  const today = todayKey();
+  if (!key || !/^\d{4}-\d{2}-\d{2}$/.test(key) || key > today) key = today;
+  const entries = foodlogFor(key);
+  const isToday = key === today;
+  // "Samma som igår": senaste dagen med mat inom en vecka bakåt
+  let copyFrom = null;
+  if (!entries.length) {
+    for (let i = 1; i <= 7 && !copyFrom; i++) {
+      const d = shiftDay(key, -i);
+      if (foodlogFor(d).length) copyFrom = d;
+    }
+  }
+  el.innerHTML = `
+    <header class="page-head"><h1>Mat</h1><div class="head-stat">Matdagbok</div></header>
+    ${foodTabs('dag')}
+    <div class="day-nav">
+      <a class="icon-btn" href="#/mat/dag/${shiftDay(key, -1)}" aria-label="Föregående dag">‹</a>
+      <div class="day-title">${esc(isToday ? 'Idag' : fmtDayKey(key))}<small>${esc(cap(DF_LONG.format(new Date(dateFromKey(key)))))}</small></div>
+      ${isToday ? '<span class="icon-btn" aria-hidden="true"></span>' : `<a class="icon-btn" href="#/mat/dag/${shiftDay(key, 1)}" aria-label="Nästa dag">›</a>`}
+    </div>
+    ${dayCard(key, { title: 'Summa' })}
+    ${entries.length
+      ? `<div class="card list-card">${entries.map(foodRow).join('')}</div>`
+      : `<div class="empty"><p>${isToday ? 'Inget loggat idag än.' : 'Inget loggat den här dagen.'} Tryck ”Ät” på ett recept, eller lägg till nedan.</p></div>`}
+    <div class="grid-2" style="margin-top:12px">
+      <button class="btn btn-primary" data-action="diary-add" data-date="${key}">+ Recept</button>
+      <button class="btn btn-secondary" data-action="diary-custom" data-date="${key}">+ Annat</button>
+    </div>
+    ${copyFrom ? `<button class="btn btn-outline btn-block" data-action="diary-copy" data-from="${copyFrom}" data-date="${key}">Samma som ${esc(fmtDayKey(copyFrom).toLowerCase())} (${plural(foodlogFor(copyFrom).length, 'rätt', 'rätter')})</button>` : ''}
+    ${diaryHistoryHtml(key)}`;
+}
+
+async function eatRecipe(r, date = todayKey()) {
+  const n = r.nutrition;
+  const opts = [0.5, 1, 1.5, 2, 3].map((p) => {
+    const bits = [fmtPortions(p)];
+    if (n && n.protein != null) bits.push(`${fmtInt(n.protein * p)} g protein`);
+    if (n && n.kcal != null) bits.push(`${fmtInt(n.kcal * p)} kcal`);
+    return { value: String(p), label: bits.join(' · ') };
+  });
+  const when = date === todayKey() ? 'idag' : fmtDayKey(date).toLowerCase();
+  const v = await actionSheet(`Ät ${when}: ${r.name}`, opts);
+  if (!v) return;
+  const res = withRewards(() => addFoodEntry({ recipe: r, portions: Number(v), date }));
+  rerender();
+  if (res.points) {
+    announceGain(res);
+  } else {
+    const t = dayTotals(foodlogFor(date));
+    const goal = proteinGoal();
+    toast(goal ? `Tillagt ✓ ${cap(when)}: ${fmtInt(t.protein)} av ${goal} g protein` : `Tillagt i matdagboken ✓`);
+  }
+}
+
+function customFoodSheet() {
+  const promise = openSheet(`
+    <form class="sheet-form" novalidate>
+      <h2 class="sheet-title">Lägg till annat</h2>
+      <label class="field"><span>Vad åt du?</span>
+        <input class="input" name="name" autocomplete="off" autocapitalize="sentences" maxlength="80" placeholder="t.ex. Skollunch, banan, proteinbar">
+      </label>
+      <div class="grid-2">
+        <label class="field"><span>kcal</span><input class="input" name="kcal" inputmode="numeric" autocomplete="off"></label>
+        <label class="field"><span>Protein g</span><input class="input" name="protein" inputmode="decimal" autocomplete="off"></label>
+        <label class="field"><span>Kolhydrater g</span><input class="input" name="carbs" inputmode="decimal" autocomplete="off"></label>
+        <label class="field"><span>Fett g</span><input class="input" name="fat" inputmode="decimal" autocomplete="off"></label>
+      </div>
+      <label class="field"><span>Kostnad kr (valfritt)</span><input class="input" name="cost" inputmode="decimal" autocomplete="off"></label>
+      <p class="muted small">Fyll i det du vet – ungefärliga värden räcker gott.</p>
+      <div class="sheet-actions">
+        <button type="button" class="btn btn-secondary" data-sheet-close>Avbryt</button>
+        <button type="submit" class="btn btn-primary">Lägg till</button>
+      </div>
+    </form>`, { top: true });
+  const form = sheetEl.querySelector('form');
+  const field = (n) => form.querySelector(`[name="${n}"]`);
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = field('name').value.trim();
+    if (!name) {
+      field('name').classList.add('invalid');
+      field('name').focus();
+      return;
+    }
+    const num = (n) => {
+      const v = parseNum(field(n).value);
+      return v == null ? null : Math.max(0, Math.round(v));
+    };
+    closeSheet({ name, per: { kcal: num('kcal'), protein: num('protein'), carbs: num('carbs'), fat: num('fat') }, cost: num('cost') });
+  });
+  field('name').focus();
+  return promise;
+}
+
+function pickRecipeToEat() {
+  // Senast ätna först, sedan alla recept
+  const recent = [];
+  for (const x of [...state.foodlog].sort((a, b) => b.at - a.at)) {
+    if (x.recipeId && !recent.includes(x.recipeId) && recipeById(x.recipeId)) recent.push(x.recipeId);
+    if (recent.length >= 6) break;
+  }
+  return pickerSheet({
+    title: 'Vad åt du?',
+    placeholder: 'Sök recept…',
+    create: null,
+    items: () => [
+      ...recent.map((id) => recipeById(id)).map((r) => ({ value: r.id, label: r.name, sub: 'Senast ätna' })),
+      ...sortRecipes(allRecipes()).filter((r) => !recent.includes(r.id)).map((r) => ({
+        value: r.id,
+        label: r.name,
+        sub: `${CATEGORY_LABEL[r.category]}${r.nutrition ? ` · ${nv(r.nutrition.protein, ' g')} protein · ${nv(r.nutrition.kcal)} kcal` : ''}`
+      }))
+    ]
+  }).then((v) => (v && v.startsWith('id:') ? v.slice(3) : null));
+}
+
+/* =================================================================
+   Vy: Poäng – översikt, medaljer och butik
+   ================================================================= */
+
+const pointsTabs = (active) => segmented([
+  ['oversikt', 'Översikt', '#/poang'],
+  ['medaljer', 'Medaljer', '#/poang/medaljer'],
+  ['butik', 'Butik', '#/poang/butik']
+], active);
+
+const freshBadges = new Set();
+
+function markBadgesSeen(rw) {
+  const fresh = rw.badges.filter((b) => b.at != null && !state.rewards.seenBadges.includes(b.id)).map((b) => b.id);
+  if (!fresh.length) return;
+  fresh.forEach((id) => freshBadges.add(id));
+  state.rewards.seenBadges = [...state.rewards.seenBadges, ...fresh];
+  saveRewards();
+}
+
+function unseenBadgeCount() {
+  if (!DB.ok) return 0;
+  return computeRewards().badges.filter((b) => b.at != null && !state.rewards.seenBadges.includes(b.id)).length;
+}
+
+function profileCard(rw) {
+  const lv = rw.level;
+  const pct = Math.min(100, ((rw.total - lv.start) / (lv.next - lv.start)) * 100);
+  return `
+    <section class="hero profile">
+      <div class="profile-top">
+        <a class="avatar-big" href="#/poang/butik" aria-label="Byt symbol i butiken">${avatarIcon()}</a>
+        <div class="grow">
+          <div class="hero-label">Nivå ${lv.level}</div>
+          <div class="profile-title">${esc(lv.title)}</div>
+          <div class="muted small">${fmtInt(lv.next - rw.total)} poäng kvar till nivå ${lv.level + 1}</div>
+        </div>
+      </div>
+      <div class="progress-line big"><div style="width:${pct}%"></div></div>
+      <div class="profile-stats">
+        <div><b>⚡ ${fmtInt(rw.balance)}</b><span>att handla för</span></div>
+        <div><b>${fmtInt(rw.total)}</b><span>intjänat totalt</span></div>
+        <div><b>${rw.streak ? '🔥 ' + rw.streak : '–'}</b><span>${rw.streak === 1 ? 'vecka i rad' : 'veckor i rad'}</span></div>
+      </div>
+    </section>`;
+}
+
+function weekGoalText(rw) {
+  const wk = rw.week;
+  if (wk.met) return `✓ Veckomålet är nått${rw.streak > 1 ? ` · 🔥 ${rw.streak} veckor i rad` : ''}`;
+  const left = wk.goal - wk.n;
+  return `${plural(left, 'pass', 'pass')} kvar till veckobonus (+${wk.bonus})${wk.nextStreak > 1 ? ` · 🔥 ${wk.nextStreak} veckor i rad` : ''}`;
+}
+
+function challengeHtml(c) {
+  const pct = Math.min(100, (c.progress / c.target) * 100);
+  return `
+    <div class="challenge${c.doneAt != null ? ' done' : ''}">
+      <span class="ch-icon">${c.icon}</span>
+      <div class="grow">
+        <div class="ch-title">${esc(c.title)}</div>
+        <div class="ch-desc">${esc(c.desc)}${c.target > 1 ? ` · ${fmtInt(c.progress)}/${fmtInt(c.target)}` : ''}</div>
+        <div class="progress-line"><div style="width:${pct}%"></div></div>
+      </div>
+      <span class="ch-pts">${c.doneAt != null ? '✓' : '+' + c.pts}</span>
+    </div>`;
+}
+
+function eventListHtml(events) {
+  return `<ul class="event-list">${events.map((e) => `
+    <li>
+      <span class="ev-icon">${e.icon}</span>
+      <span class="ev-text"><b>${esc(e.text)}</b><small>${esc(cap(fmtDay(e.at)))}${e.sub ? ' · ' + esc(e.sub) : ''}</small></span>
+      <span class="ev-pts">+${fmtInt(e.pts)}</span>
+    </li>`).join('')}</ul>`;
+}
+
+function badgeTile(b) {
+  const got = b.at != null;
+  let sub;
+  if (got) sub = `+${b.pts}`;
+  else if (b.metric === 'volume') sub = `${fmtInt(b.value / 1000)} / ${fmtInt(b.goal / 1000)} ton`;
+  else if (b.metric === 'maxWeight') sub = `${fmtNum(b.value)} / ${b.goal} kg`;
+  else if (b.goal > 1) sub = `${fmtInt(b.value)} / ${fmtInt(b.goal)}`;
+  else sub = '🔒';
+  return `
+    <button class="badge-tile${got ? '' : ' locked'}${freshBadges.has(b.id) ? ' fresh' : ''}" data-action="badge-info" data-id="${b.id}">
+      <span class="b-icon">${b.icon}</span>
+      <span class="b-name">${esc(b.name)}</span>
+      <span class="b-sub">${esc(sub)}</span>
+    </button>`;
+}
+
+function viewPoints(el) {
+  const rw = computeRewards();
+  markBadgesSeen(rw);
+  const fresh = rw.badges.filter((b) => freshBadges.has(b.id));
+  el.innerHTML = `
+    <header class="page-head"><h1>Poäng</h1><div class="head-stat">⚡ ${fmtInt(rw.balance)}</div></header>
+    ${pointsTabs('oversikt')}
+    ${profileCard(rw)}
+    <section class="card week-card">
+      <div class="day-head"><b>Veckomål: ${rw.week.n} av ${plural(rw.week.goal, 'pass', 'pass')}</b><a href="#/mer">Ändra</a></div>
+      <div class="week-pips">${Array.from({ length: rw.week.goal }, (_, i) => `<span class="pip${i < rw.week.n ? ' on' : ''}"></span>`).join('')}</div>
+      <p class="muted small" style="margin:8px 0 0">${esc(weekGoalText(rw))}</p>
+    </section>
+    <h2 class="section-title">Veckans utmaningar</h2>
+    <section class="card challenges">
+      ${rw.challenges.map(challengeHtml).join('')}
+      <p class="muted small" style="margin:10px 0 0">Nya utmaningar varje måndag.</p>
+    </section>
+    ${fresh.length ? `
+      <h2 class="section-title">Nya medaljer 🎉</h2>
+      <div class="badge-grid">${fresh.map(badgeTile).join('')}</div>` : ''}
+    <h2 class="section-title">Senaste poängen</h2>
+    ${rw.events.length
+      ? `<section class="card">${eventListHtml(rw.events.slice(0, 20))}</section>`
+      : '<div class="empty"><p>Inga poäng än. Kör ett pass eller logga mat så börjar det rulla in!</p></div>'}
+    <details class="card how">
+      <summary>Så får du poäng</summary>
+      <ul>
+        <li><b>${PTS.workout}</b> för varje pass + <b>${PTS.perSet}</b> per avbockat set</li>
+        <li><b>${PTS.prWeight}</b> för ny tyngsta vikt i en övning, <b>${PTS.prReps}</b> för fler reps på din tyngsta vikt</li>
+        <li><b>${PTS.week}</b> när du når veckomålet, +${PTS.streakStep} extra för varje vecka i rad (upp till +${PTS.streakMax})</li>
+        <li><b>${PTS.protein}</b> för varje dag du når proteinmålet, <b>${PTS.kcal}</b> för kalorimålet</li>
+        <li>Bonus för veckans utmaningar och för medaljer</li>
+      </ul>
+      <p class="muted small">Poängen räknas fram från din historik. Det du handlar för i butiken sänker inte din nivå – nivån bygger på allt du tjänat totalt.</p>
+    </details>
+    <a class="btn btn-primary btn-block btn-lg" href="#/poang/butik">Till butiken · ⚡ ${fmtInt(rw.balance)}</a>`;
+}
+
+function viewBadges(el) {
+  const rw = computeRewards();
+  markBadgesSeen(rw);
+  const got = rw.badges.filter((b) => b.at != null).length;
+  el.innerHTML = `
+    <header class="page-head"><h1>Poäng</h1><div class="head-stat">${got} av ${rw.badges.length} medaljer</div></header>
+    ${pointsTabs('medaljer')}
+    <p class="muted small" style="margin:0 4px 12px">Varje medalj ger bonuspoäng. Tryck på en medalj för att se vad som krävs.</p>
+    <div class="badge-grid">${rw.badges.map(badgeTile).join('')}</div>`;
+}
+
+function shopButton(kind, item, rw) {
+  if (owns(kind, item.id)) {
+    return equipped(kind).id === item.id
+      ? '<span class="shop-state">✓ Används</span>'
+      : `<button class="btn btn-secondary btn-sm" data-action="shop-equip" data-kind="${kind}" data-id="${item.id}">Använd</button>`;
+  }
+  if (item.minLevel && rw.level.level < item.minLevel) return `<span class="shop-state locked">🔒 Nivå ${item.minLevel}</span>`;
+  return `<button class="btn ${rw.balance >= item.price ? 'btn-primary' : 'btn-outline'} btn-sm" data-action="shop-buy" data-kind="${kind}" data-id="${item.id}">⚡ ${fmtInt(item.price)}</button>`;
+}
+
+function viewShop(el) {
+  const rw = computeRewards();
+  el.innerHTML = `
+    <header class="page-head"><h1>Poäng</h1><div class="head-stat">⚡ ${fmtInt(rw.balance)} att handla för</div></header>
+    ${pointsTabs('butik')}
+    <h2 class="section-title">Färgteman</h2>
+    <div class="shop-grid">
+      ${THEMES.map((t) => `
+        <div class="shop-tile${equipped('theme').id === t.id ? ' active' : ''}">
+          <span class="swatch" style="--c1:${t.colors[0]};--c2:${t.colors[1]}"></span>
+          <span class="shop-name">${esc(t.name)}</span>
+          ${shopButton('theme', t, rw)}
+        </div>`).join('')}
+    </div>
+    <h2 class="section-title">Din symbol</h2>
+    <p class="muted small" style="margin:-4px 4px 10px">Syns på startsidan och i poängprofilen.</p>
+    <div class="shop-grid avatars">
+      ${AVATARS.map((a) => `
+        <div class="shop-tile${equipped('avatar').id === a.id ? ' active' : ''}">
+          <span class="shop-emoji">${a.icon}</span>
+          <span class="shop-name">${esc(a.name)}</span>
+          ${shopButton('avatar', a, rw)}
+        </div>`).join('')}
+    </div>
+    <h2 class="section-title">Firanden</h2>
+    <p class="muted small" style="margin:-4px 4px 10px">Visas när du avslutar ett pass, slår personbästa eller går upp i nivå.</p>
+    <div class="card list-card">
+      ${FX.map((f) => `
+        <div class="fx-row">
+          <span class="grow"><b>${esc(f.name)}</b> ${f.chars ? f.chars.join('') : '🎊'}</span>
+          <button class="btn btn-ghost btn-sm" data-action="fx-test" data-id="${f.id}">Testa</button>
+          ${shopButton('fx', f, rw)}
+        </div>`).join('')}
+    </div>
+    <p class="muted small" style="text-align:center;margin-top:14px">Det du köper sänker inte din nivå – nivån räknas på allt du tjänat totalt.</p>`;
+}
+
+/* =================================================================
    Vy: Mer (backup, inställningar, installation)
    ================================================================= */
 
@@ -2034,7 +3041,7 @@ function viewMore(el) {
   const s = state.settings;
   const last = state.meta.lastBackupAt;
   const restOpts = REST_OPTIONS.map((sec) => `<option value="${sec}" ${s.restSeconds === sec ? 'selected' : ''}>${sec ? fmtClock(sec) + ' min' : 'Av'}</option>`).join('');
-  const counts = `${plural(finishedWorkouts().length, 'loggat pass', 'loggade pass')}, ${plural(state.templates.length, 'passmall', 'passmallar')}, ${plural(activeExercises().length, 'övning', 'övningar')} och ${plural(state.recipes.length, 'eget recept', 'egna recept')}`;
+  const counts = `${plural(finishedWorkouts().length, 'loggat pass', 'loggade pass')}, ${plural(state.templates.length, 'passmall', 'passmallar')}, ${plural(activeExercises().length, 'övning', 'övningar')}, ${plural(state.recipes.length, 'eget recept', 'egna recept')} och ${plural(new Set(state.foodlog.map((x) => x.date)).size, 'dag', 'dagar')} i matdagboken`;
 
   let install;
   if (isStandalone()) {
@@ -2072,11 +3079,15 @@ function viewMore(el) {
       </label>
     </section>
     <section class="card">
-      <h2>Vilotimer</h2>
+      <h2>Träning</h2>
       <label class="field" style="margin-bottom:6px"><span>Vilotid mellan set</span>
         <select data-change="rest-setting">${restOpts}</select>
       </label>
-      <p class="muted small">Startar automatiskt när du bockar av ett set.</p>
+      <p class="muted small">Vilotimern startar automatiskt när du bockar av ett set.</p>
+      <label class="field" style="margin-bottom:6px"><span>Veckomål</span>
+        <select data-change="weekly-goal">${[1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}"${s.weeklyGoal === n ? ' selected' : ''}>${plural(n, 'pass', 'pass')} per vecka</option>`).join('')}</select>
+      </label>
+      <p class="muted small">Når du veckomålet får du veckobonus, och extra för varje vecka i rad.</p>
     </section>
     <section class="card">
       <h2>Installera</h2>
@@ -2152,7 +3163,9 @@ function exportBackup() {
     templates: state.templates,
     workouts: state.workouts,
     recipes: state.recipes,
-    food: state.food
+    foodlog: state.foodlog,
+    food: state.food,
+    rewards: state.rewards
   };
   const json = JSON.stringify(payload, null, 1);
   const filename = `momentum-backup-${toDateInput(Date.now())}.json`;
@@ -2212,13 +3225,15 @@ async function importBackupFile(file) {
   }
   const exportedAt = Date.parse(obj.exportedAt);
   const date = Number.isFinite(exportedAt) ? fmtDay(exportedAt) : 'okänt datum';
-  const hasData = state.workouts.length || state.templates.length || state.exercises.length || state.recipes.length;
+  const hasData = state.workouts.length || state.templates.length || state.exercises.length || state.recipes.length || state.foodlog.length;
   const parts = [
     plural(data.workouts.filter((w) => w.finishedAt).length, 'loggat pass', 'loggade pass'),
     plural(data.templates.length, 'passmall', 'passmallar'),
     plural(data.exercises.filter((e) => !e.archived).length, 'övning', 'övningar')
   ];
   if (data.recipes.length) parts.push(plural(data.recipes.length, 'eget recept', 'egna recept'));
+  const foodDays = new Set(data.foodlog.map((x) => x.date)).size;
+  if (foodDays) parts.push(plural(foodDays, 'dag', 'dagar') + ' i matdagboken');
   const ok = await confirmSheet({
     title: 'Återställ backup?',
     text: `Backupen är från ${date} och innehåller ${parts.slice(0, -1).join(', ')} och ${parts[parts.length - 1]}.` +
@@ -2240,8 +3255,11 @@ async function importBackupFile(file) {
   state.templates = data.templates;
   state.workouts = data.workouts;
   state.recipes = data.recipes;
+  state.foodlog = data.foodlog;
   state.food = data.food;
+  state.rewards = data.rewards;
   state.settings = data.settings;
+  applyTheme();
   markOnboarded();
   // Backupfilen finns ju redan – påminn inte direkt om en ny backup
   if (Number.isFinite(exportedAt) && exportedAt > (state.meta.lastBackupAt || 0)) {
@@ -2325,7 +3343,10 @@ const actions = {
       if (set.weight == null) set.weight = 0;
       set.done = true;
       set.doneAt = Date.now();
-      if (currentMode === 'active') startRest(state.settings.restSeconds);
+      if (currentMode === 'active') {
+        startRest(state.settings.restSeconds);
+        checkLivePR(w, i, set);
+      }
     }
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
     saveNow('workouts', w);
@@ -2461,13 +3482,17 @@ const actions = {
     if (!ok || currentWorkout !== w) return;
     const now = Date.now();
     const lastDone = Math.max(0, ...w.exercises.flatMap((e) => e.sets.map((s) => s.doneAt || 0)));
-    // Glömt avsluta? Då räknas passet som slut strax efter sista setet.
-    w.finishedAt = now - w.startedAt > 4 * 3600000 && lastDone > w.startedAt ? lastDone + 60000 : now;
-    finalizeWorkout(w);
+    const res = withRewards(() => {
+      // Glömt avsluta? Då räknas passet som slut strax efter sista setet.
+      w.finishedAt = now - w.startedAt > 4 * 3600000 && lastDone > w.startedAt ? lastDone + 60000 : now;
+      finalizeWorkout(w);
+    });
     saveNow('workouts', w);
     stopRest();
     requestPersist();
-    toast('Passet är sparat 💪');
+    livePRs.clear();
+    if (res.points) pendingReward = { gained: res.gained, before: res.before, after: res.after, title: 'Passet är sparat 💪' };
+    else toast('Passet är sparat 💪');
     location.hash = '#/historik/' + w.id;
   },
   'cancel-workout': async () => {
@@ -2640,6 +3665,13 @@ const actions = {
   },
 
   // Recept
+  'open-recipe': (el) => {
+    location.hash = `#/mat/recept/${encodeURIComponent(el.dataset.id)}`;
+  },
+  'eat': async (el) => {
+    const r = recipeById(el.dataset.id);
+    if (r) await eatRecipe(r, todayKey());
+  },
   'recipe-filter': (el) => {
     recipeFilter = el.dataset.f;
     rerender();
@@ -2737,6 +3769,134 @@ const actions = {
     toast('Klart – välj recept för nya veckan');
   },
 
+  // Matdagbok
+  'diary-add': async (el) => {
+    const id = await pickRecipeToEat();
+    const r = id && recipeById(id);
+    if (r) await eatRecipe(r, el.dataset.date || todayKey());
+  },
+  'diary-custom': async (el) => {
+    const v = await customFoodSheet();
+    if (!v) return;
+    const date = el.dataset.date || todayKey();
+    const res = withRewards(() => addFoodEntry({ name: v.name, per: v.per, cost: v.cost, date }));
+    rerender();
+    if (res.points) announceGain(res);
+    else toast('Tillagt i matdagboken ✓');
+  },
+  'diary-copy': (el) => {
+    const from = foodlogFor(el.dataset.from);
+    const date = el.dataset.date;
+    if (!from.length || !date) return;
+    const res = withRewards(() => {
+      for (const x of from) {
+        const entry = { ...x, id: uid(), date, at: date === todayKey() ? Date.now() : dateFromKey(date) + 12 * 3600000, per: { ...x.per } };
+        state.foodlog.push(entry);
+        putRec('foodlog', entry);
+      }
+    });
+    rerender();
+    if (res.points) announceGain(res);
+    else toast(`${plural(from.length, 'rätt', 'rätter')} tillagda ✓`);
+  },
+  'diary-edit': async (el) => {
+    const x = state.foodlog.find((f) => f.id === el.dataset.id);
+    if (!x) return;
+    const opts = [0.5, 1, 1.5, 2, 3]
+      .filter((p) => p !== x.portions)
+      .map((p) => ({ value: 'p:' + p, label: `Ändra till ${fmtPortions(p)}` }));
+    if (x.recipeId && recipeById(x.recipeId)) opts.push({ value: 'open', label: 'Visa receptet' });
+    opts.push({ value: 'remove', label: 'Ta bort', danger: true });
+    const v = await actionSheet(`${x.name} (${fmtPortions(x.portions)})`, opts);
+    if (!v) return;
+    if (v === 'open') {
+      location.hash = `#/mat/recept/${encodeURIComponent(x.recipeId)}`;
+    } else if (v === 'remove') {
+      state.foodlog = state.foodlog.filter((f) => f.id !== x.id);
+      delRec('foodlog', x.id);
+      rerender();
+    } else if (v.startsWith('p:')) {
+      const res = withRewards(() => { x.portions = Number(v.slice(2)); });
+      putRec('foodlog', x);
+      rerender();
+      if (res.points) announceGain(res);
+    }
+  },
+  'diary-remove': (el) => {
+    const x = state.foodlog.find((f) => f.id === el.dataset.id);
+    if (!x) return;
+    state.foodlog = state.foodlog.filter((f) => f.id !== x.id);
+    delRec('foodlog', x.id);
+    rerender();
+    toast(`${x.name} är borttagen`);
+  },
+
+  // Poäng och butik
+  'badge-info': (el) => {
+    const b = computeRewards().badges.find((x) => x.id === el.dataset.id);
+    if (!b) return;
+    const got = b.at != null;
+    let progress = '';
+    if (!got && b.goal > 1) {
+      progress = b.metric === 'volume'
+        ? `Du har lyft ${fmtInt(b.value / 1000)} av ${fmtInt(b.goal / 1000)} ton.`
+        : b.metric === 'maxWeight' ? `Ditt tyngsta lyft: ${fmtNum(b.value)} kg.` : `Du är på ${fmtInt(b.value)} av ${fmtInt(b.goal)}.`;
+    }
+    openSheet(`
+      <div class="badge-sheet${got ? '' : ' locked'}">
+        <div class="b-icon">${b.icon}</div>
+        <h2 class="sheet-title">${esc(b.name)}</h2>
+        <p class="sheet-text">${esc(b.desc)}</p>
+        <p class="b-status">${got ? `✓ Tagen ${esc(fmtDay(b.at))} · +${b.pts} poäng` : `${esc(progress)} Ger +${b.pts} poäng.`}</p>
+      </div>
+      <button class="btn btn-secondary btn-block btn-lg" data-sheet-close>Stäng</button>`);
+  },
+  'shop-buy': async (el) => {
+    const kind = el.dataset.kind;
+    const item = shopItem(kind, el.dataset.id);
+    if (!item || owns(kind, item.id)) return;
+    const rw = computeRewards();
+    if (item.minLevel && rw.level.level < item.minLevel) {
+      toast(`Låses upp på nivå ${item.minLevel}`);
+      return;
+    }
+    if (rw.balance < item.price) {
+      await confirmSheet({
+        title: `${item.icon ? item.icon + ' ' : ''}${item.name}`,
+        text: `Kostar ${fmtInt(item.price)} poäng. Du har ${fmtInt(rw.balance)} – det fattas ${fmtInt(item.price - rw.balance)}.\nKör ett pass eller slå ett personbästa så är du snart där!`,
+        ok: 'Okej', cancel: 'Stäng'
+      });
+      return;
+    }
+    const ok = await confirmSheet({
+      title: `Köpa ${item.icon ? item.icon + ' ' : ''}${item.name}?`,
+      text: `Det kostar ${fmtInt(item.price)} poäng. Du har ${fmtInt(rw.balance)} poäng.`,
+      ok: `Köp för ⚡ ${fmtInt(item.price)}`
+    });
+    if (!ok) return;
+    state.rewards.purchases.push({ item: `${kind}:${item.id}`, cost: item.price, at: Date.now() });
+    state.rewards.equipped[kind] = item.id;
+    saveRewards();
+    applyTheme();
+    rerender();
+    toast(`${item.name} är din! ✓`);
+    celebrate({ small: kind !== 'fx' });
+  },
+  'shop-equip': (el) => {
+    const kind = el.dataset.kind;
+    const item = shopItem(kind, el.dataset.id);
+    if (!item || !owns(kind, item.id)) return;
+    state.rewards.equipped[kind] = item.id;
+    saveRewards();
+    applyTheme();
+    rerender();
+    toast(`${item.name} används nu ✓`);
+  },
+  'fx-test': (el) => {
+    const fx = shopItem('fx', el.dataset.id);
+    if (fx) celebrate({ fx });
+  },
+
   // Inköpslista
   'shop-toggle': (el) => {
     const key = el.dataset.key;
@@ -2814,7 +3974,7 @@ const actions = {
   'wipe-all': async () => {
     const ok = await confirmSheet({
       title: 'Radera all data?',
-      text: 'Alla pass, övningar, recept och all historik raderas från den här telefonen. Det går inte att ångra.\n\nTa en backup först om du vill kunna få tillbaka datan.',
+      text: 'Alla pass, övningar, recept, matdagboken, poängen och all historik raderas från den här telefonen. Det går inte att ångra.\n\nTa en backup först om du vill kunna få tillbaka datan.',
       ok: 'Radera allt', danger: true
     });
     if (!ok) return;
@@ -2829,8 +3989,11 @@ const actions = {
     state.templates = [];
     state.workouts = [];
     state.recipes = [];
+    state.foodlog = [];
     state.food = emptyFood();
+    state.rewards = emptyRewards();
     state.settings = { ...DEFAULT_SETTINGS, avoid: [...DEFAULT_SETTINGS.avoid] };
+    applyTheme();
     state.meta = { onboarded: false, lastBackupAt: null, backupSnoozedAt: null };
     toast('All data är raderad');
     location.hash = '#/';
@@ -2859,7 +4022,7 @@ const forms = {
     const field = (n) => form.querySelector(`[name="${n}"]`);
     const f = { name: field('name'), category: field('category'), servings: field('servings'), time: field('time'),
       ingredients: field('ingredients'), steps: field('steps'), protein: field('protein'), kcal: field('kcal'),
-      carbs: field('carbs'), fat: field('fat') };
+      carbs: field('carbs'), fat: field('fat'), cost: field('cost') };
     const name = f.name.value.trim();
     if (!name) {
       f.name.classList.add('invalid');
@@ -2886,13 +4049,18 @@ const forms = {
       ingredients: f.ingredients.value.split('\n').map(parseIngredientLine).filter(Boolean),
       steps: f.steps.value.split('\n').map((s) => s.trim()).filter(Boolean),
       nutrition,
+      cost: parseNum(f.cost.value) != null ? Math.max(0, Math.round(parseNum(f.cost.value) * 10) / 10) : null,
       createdAt: existing ? existing.createdAt : Date.now()
     };
-    if (existing) Object.assign(existing, recipe);
-    else state.recipes.push(recipe);
+    const res = withRewards(() => {
+      if (existing) Object.assign(existing, recipe);
+      else state.recipes.push(recipe);
+    });
     putRec('recipes', existing || recipe);
     const avoided = avoidedIn(recipe);
-    toast(avoided.length ? `Sparat – obs, innehåller ${avoided.join(', ')}` : 'Receptet är sparat ✓', avoided.length ? 'error' : '');
+    if (avoided.length) toast(`Sparat – obs, innehåller ${avoided.join(', ')}`, 'error');
+    else if (res.points) setTimeout(() => announceGain(res), 50);
+    else toast('Receptet är sparat ✓');
     location.hash = `#/mat/recept/${encodeURIComponent(recipe.id)}`;
   }
 };
@@ -2960,6 +4128,17 @@ const inputs = {
 };
 
 const changes = {
+  'recipe-sort': (el) => {
+    state.settings.recipeSort = RECIPE_SORTS.some(([k]) => k === el.value) ? el.value : 'standard';
+    saveSettings();
+    const list = $('#recipe-list');
+    if (list) list.innerHTML = recipeListHtml();
+  },
+  'weekly-goal': (el) => {
+    state.settings.weeklyGoal = clampInt(Number(el.value), 1, 7, 3);
+    saveSettings();
+    toast(`Veckomål: ${plural(state.settings.weeklyGoal, 'pass', 'pass')} per vecka`);
+  },
   'rest-setting': (el) => {
     state.settings.restSeconds = Number(el.value) || 0;
     saveSettings();
@@ -3156,6 +4335,8 @@ async function init() {
       DB.error = 'Kunde inte läsa din data: ' + (err && err.message ? err.message : err);
     }
   }
+
+  applyTheme();
 
   // Öppnar man appen mitt i ett pass hamnar man direkt i passet
   const active = activeWorkout();

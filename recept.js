@@ -1,4 +1,4 @@
-/* Momentum – inbyggda recept (genererade). Näringsvärden per portion är ungefärliga.
+/* Momentum – inbyggda recept (genererade). Näringsvärden och kostnad (kr) per portion är ungefärliga.
    Inga recept innehåller valnötter. */
 const BUILTIN_RECIPES = [
  {
@@ -59,7 +59,8 @@ const BUILTIN_RECIPES = [
    "protein": 32,
    "carbs": 44,
    "fat": 14
-  }
+  },
+  "cost": 16
  },
  {
   "id": "b-overnight-oats",
@@ -120,7 +121,8 @@ const BUILTIN_RECIPES = [
    "protein": 33,
    "carbs": 43,
    "fat": 8
-  }
+  },
+  "cost": 16
  },
  {
   "id": "b-aggrora-keso",
@@ -180,7 +182,8 @@ const BUILTIN_RECIPES = [
    "protein": 40,
    "carbs": 35,
    "fat": 27
-  }
+  },
+  "cost": 21
  },
  {
   "id": "b-proteinpannkakor",
@@ -238,7 +241,8 @@ const BUILTIN_RECIPES = [
    "protein": 37,
    "carbs": 43,
    "fat": 24
-  }
+  },
+  "cost": 20
  },
  {
   "id": "b-skyrbowl",
@@ -291,7 +295,8 @@ const BUILTIN_RECIPES = [
    "protein": 40,
    "carbs": 54,
    "fat": 10
-  }
+  },
+  "cost": 20
  },
  {
   "id": "b-kyckling-ris-broccoli",
@@ -365,7 +370,8 @@ const BUILTIN_RECIPES = [
    "protein": 46,
    "carbs": 73,
    "fat": 10
-  }
+  },
+  "cost": 25
  },
  {
   "id": "b-kycklingcurry",
@@ -439,7 +445,8 @@ const BUILTIN_RECIPES = [
    "protein": 44,
    "carbs": 75,
    "fat": 14
-  }
+  },
+  "cost": 29
  },
  {
   "id": "b-kottfarssas",
@@ -530,7 +537,8 @@ const BUILTIN_RECIPES = [
    "protein": 42,
    "carbs": 64,
    "fat": 22
-  }
+  },
+  "cost": 26
  },
  {
   "id": "b-chili",
@@ -621,7 +629,8 @@ const BUILTIN_RECIPES = [
    "protein": 41,
    "carbs": 79,
    "fat": 18
-  }
+  },
+  "cost": 30
  },
  {
   "id": "b-ugnslax",
@@ -693,7 +702,8 @@ const BUILTIN_RECIPES = [
    "protein": 44,
    "carbs": 46,
    "fat": 24
-  }
+  },
+  "cost": 45
  },
  {
   "id": "b-tacobowl",
@@ -778,7 +788,8 @@ const BUILTIN_RECIPES = [
    "protein": 53,
    "carbs": 76,
    "fat": 12
-  }
+  },
+  "cost": 34
  },
  {
   "id": "b-tonfiskpasta",
@@ -849,7 +860,8 @@ const BUILTIN_RECIPES = [
    "protein": 54,
    "carbs": 77,
    "fat": 15
-  }
+  },
+  "cost": 31
  },
  {
   "id": "b-kycklinglar-sotpotatis",
@@ -922,7 +934,8 @@ const BUILTIN_RECIPES = [
    "protein": 48,
    "carbs": 42,
    "fat": 29
-  }
+  },
+  "cost": 36
  },
  {
   "id": "b-linsgryta",
@@ -1026,7 +1039,8 @@ const BUILTIN_RECIPES = [
    "protein": 32,
    "carbs": 101,
    "fat": 13
-  }
+  },
+  "cost": 23
  },
  {
   "id": "b-omelett",
@@ -1086,7 +1100,8 @@ const BUILTIN_RECIPES = [
    "protein": 40,
    "carbs": 3,
    "fat": 28
-  }
+  },
+  "cost": 29
  },
  {
   "id": "b-kycklingwraps",
@@ -1169,7 +1184,8 @@ const BUILTIN_RECIPES = [
    "protein": 52,
    "carbs": 47,
    "fat": 10
-  }
+  },
+  "cost": 35
  },
  {
   "id": "b-proteinshake",
@@ -1222,7 +1238,8 @@ const BUILTIN_RECIPES = [
    "protein": 41,
    "carbs": 54,
    "fat": 15
-  }
+  },
+  "cost": 18
  },
  {
   "id": "b-kvarg-hallon",
@@ -1269,7 +1286,8 @@ const BUILTIN_RECIPES = [
    "protein": 31,
    "carbs": 20,
    "fat": 9
-  }
+  },
+  "cost": 18
  },
  {
   "id": "b-tonfiskrora",
@@ -1323,7 +1341,8 @@ const BUILTIN_RECIPES = [
    "protein": 43,
    "carbs": 35,
    "fat": 2
-  }
+  },
+  "cost": 23
  },
  {
   "id": "b-chokladkvarg",
@@ -1370,6 +1389,7 @@ const BUILTIN_RECIPES = [
    "protein": 29,
    "carbs": 29,
    "fat": 2
-  }
+  },
+  "cost": 14
  }
 ];
