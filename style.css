@@ -1281,6 +1281,82 @@ body.in-workout #toast { bottom: calc(var(--safe-b) + 100px); }
   .spark { width: 52px; }
 }
 
+/* ---------- Övningsguide ---------- */
+
+.guide-intro p { margin: 0 0 10px; }
+.guide-intro p.muted { margin: 8px 0 0; }
+.ev-legend { display: flex; flex-wrap: wrap; gap: 6px; }
+.ev {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ev span { color: var(--chart); font-size: 10px; letter-spacing: 1px; }
+
+.meter-list .meter-row {
+  display: grid;
+  grid-template-columns: minmax(0, 9em) minmax(0, 1fr) 4.6em 18px;
+  grid-template-areas: "name track val chev";
+  align-items: center;
+  gap: 4px 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+  color: inherit;
+  text-decoration: none;
+}
+.meter-list .meter-row:first-child { border-top: 0; }
+.m-name { grid-area: name; font-weight: 650; font-size: 15px; }
+.m-track { grid-area: track; position: relative; height: 8px; border-radius: 4px; background: var(--sky-soft); overflow: hidden; }
+.m-zone { position: absolute; top: 0; bottom: 0; background: var(--sky-soft-2); }
+.m-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--chart); }
+.m-val { grid-area: val; text-align: right; font-size: 14px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.m-val b { color: var(--text); }
+.m-val small { display: block; font-size: 11px; }
+.meter-row .chevron { grid-area: chev; padding: 0; font-size: 20px; }
+@media (max-width: 480px) {
+  .meter-list .meter-row { grid-template-columns: minmax(0, 1fr) auto 18px; grid-template-areas: "name val chev" "track track chev"; }
+}
+
+.principles ol { margin: 0; padding-left: 20px; }
+.principles li { margin-bottom: 10px; color: var(--muted); }
+.principles li b { color: var(--text); }
+.src { color: var(--faint); font-size: 12px; }
+.src a { color: var(--blue-ink); }
+.principles .src { display: block; margin-top: 2px; }
+
+.about { margin: 0; }
+.mine-row { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
+.mine-row:first-child { border-top: 0; padding-top: 0; }
+.mine-row b { flex: none; font-variant-numeric: tabular-nums; }
+.hint { margin: 10px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); font-size: 14px; }
+
+.guide-ex .ge-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.guide-ex h3 { font-size: 17px; min-width: 0; }
+.guide-ex p { margin: 0 0 6px; }
+.ge-tip { color: var(--muted); font-size: 14px; }
+.ge-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 10px; }
+.ge-have { color: var(--blue-ink); font-weight: 650; font-size: 14px; }
+.ge-hint { flex-basis: 100%; color: var(--muted); font-size: 13px; }
+.ge-plan { color: var(--muted); font-size: 13px; }
+
+.muscle-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; margin-bottom: 8px; }
+.muscle-grid .check-line { font-size: 15px; padding: 9px 2px; }
+
+.link-card { display: flex; align-items: center; gap: 12px; padding: 14px 8px 14px 16px; }
+.link-card .lc-ic { font-size: 22px; }
+.link-card .grow { flex: 1; min-width: 0; }
+.link-card .grow b { display: block; }
+.link-card .grow span { display: block; color: var(--muted); font-size: 14px; }
+
 /* ---------- Färgteman (köps i butiken) ---------- */
 
 :root[data-theme="mint"] {

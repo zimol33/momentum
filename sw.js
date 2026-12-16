@@ -1,7 +1,7 @@
 /* Momentum – service worker (gör att appen fungerar offline)
    VIKTIGT: Höj VERSION varje gång någon fil ändras, annars ser
    telefonen inte att det finns en ny version. */
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const CACHE = 'momentum-' + VERSION;
 const ASSETS = [
   './',

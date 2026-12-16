@@ -28,7 +28,7 @@
    automatiskt och inget försvinner.
    ================================================================= */
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const SCHEMA_VERSION = 3;
 const DB_NAME = 'momentum';
 const DB_VERSION = 3;
@@ -540,6 +540,7 @@ function normalizeData(data) {
     id: String(e.id),
     name: String(e.name ?? 'Namnlös övning').slice(0, 80),
     ...(numOrNull(e.step) > 0 && numOrNull(e.step) <= 50 ? { step: numOrNull(e.step) } : { step: undefined }),
+    ...(Array.isArray(e.muscles) ? { muscles: e.muscles.filter((m) => MUSCLE_IDS.includes(m)) } : { muscles: undefined }),
     archived: !!e.archived,
     createdAt: numOrNull(e.createdAt) ?? Date.now()
   }));
@@ -1671,6 +1672,13 @@ function render() {
   } else if (p0 === 'ovningar') {
     tab = 'templates';
     viewExercises(view);
+  } else if (p0 === 'guide' && p1) {
+    tab = 'templates';
+    if (!GUIDE[p1]) { location.replace('#/guide'); return; }
+    viewGuideMuscle(view, p1);
+  } else if (p0 === 'guide') {
+    tab = 'templates';
+    viewGuide(view);
   } else if (p0 === 'mat') {
     tab = 'food';
     if (p1 === 'recept' && p2) {
@@ -2749,6 +2757,13 @@ function viewProgress(el) {
       </details>
     </section>`;
 
+  html += `
+    <a class="card link-card" href="#/guide">
+      <span class="lc-ic" aria-hidden="true">💪</span>
+      <span class="grow"><b>Set per muskelgrupp</b><span>Se vilka muskler som får för lite och vilka övningar som växer bäst</span></span>
+      <span class="chevron" aria-hidden="true">›</span>
+    </a>`;
+
   // Senaste rekorden
   const prs = computeRewards().events.filter((e) => e.pr && e.ex).sort((a, b) => b.at - a.at).slice(0, 5);
   if (prs.length) {
@@ -2942,6 +2957,390 @@ function viewProgressExercise(el, id, back) {
 }
 
 /* =================================================================
+   Övningsguide – bästa övningarna per muskelgrupp enligt forskningen
+   ================================================================= */
+
+const MUSCLES = [
+  ['brost', 'Bröst'],
+  ['rygg', 'Rygg'],
+  ['axel-fram', 'Axlar – framsida'],
+  ['axel-sida', 'Axlar – sidan'],
+  ['axel-bak', 'Axlar – baksida'],
+  ['biceps', 'Biceps'],
+  ['triceps', 'Triceps'],
+  ['framsida', 'Framsida lår'],
+  ['baksida', 'Baksida lår'],
+  ['sate', 'Säte'],
+  ['vader', 'Vader'],
+  ['mage', 'Mage']
+].map(([id, name]) => ({ id, name }));
+const MUSCLE_IDS = MUSCLES.map((m) => m.id);
+const muscleName = (id) => (MUSCLES.find((m) => m.id === id) || { name: id }).name;
+const SET_TARGET = [10, 20];   // riktmärke set per muskel och vecka
+const METER_MAX = 25;
+
+// Gissar muskelgrupp från övningens namn (första regeln som passar gäller)
+const MUSCLE_RULES = [
+  [/rear delt|bakre axl|reverse fly|face ?pull/, ['axel-bak']],
+  [/lateral|sidolyft|side raise/, ['axel-sida']],
+  [/axelpress|shoulder press|militärpress|overhead press|arnold/, ['axel-fram']],
+  [/front raise|framlyft/, ['axel-fram']],
+  [/dips/, ['brost', 'triceps']],
+  [/triceps|pushdown|skull|fransk press|french press/, ['triceps']],
+  [/bröst|bänkpress|bench|chest|flye|fly\b|pec deck|crossover|armhävning|push-?up/, ['brost']],
+  [/leg curl|lårcurl|hamstring|nordic/, ['baksida']],
+  [/leg extension|benspark|knäextension/, ['framsida']],
+  [/vad|calf/, ['vader']],
+  [/knäböj|squat|hack|benpress|leg press|utfall|lunge|bulgarian|split/, ['framsida', 'sate']],
+  [/marklyft|deadlift|rdl|good morning/, ['baksida', 'sate']],
+  [/hip thrust|höftlyft|glute|abduk|kickback/, ['sate']],
+  [/curl/, ['biceps']],
+  [/pulldown|lats|chins|pull-?up|rodd|row|pullover/, ['rygg']],
+  [/crunch|mage|situp|sit-up|plank|benlyft|leg raise|ab wheel/, ['mage']]
+];
+
+function guessMuscles(name) {
+  const n = lower(name);
+  for (const [re, ids] of MUSCLE_RULES) if (re.test(n)) return ids;
+  return [];
+}
+
+const musclesOf = (ex) => (!ex ? [] : Array.isArray(ex.muscles) ? ex.muscles : guessMuscles(ex.name));
+
+const SOURCES = {
+  chaves2020: ['Chaves m.fl. 2020', 'https://pmc.ncbi.nlm.nih.gov/articles/PMC7449336/'],
+  larsen2025: ['Larsen m.fl. 2025', 'https://doi.org/10.3389/fphys.2025.1611468'],
+  curl2025: ['Int J Sports Med 2025', 'https://doi.org/10.1055/a-2517-0509'],
+  pedrosa2023: ['Pedrosa m.fl. 2023', 'https://pubmed.ncbi.nlm.nih.gov/36828324/'],
+  zabaleta2023: ['Zabaleta-Korta m.fl. 2023', 'https://pubmed.ncbi.nlm.nih.gov/37559762/'],
+  maeo2022: ['Maeo m.fl. 2022', 'https://doi.org/10.1080/17461391.2022.2100279'],
+  wolf2025: ['Wolf m.fl. 2025 (översikt)', 'https://doi.org/10.1016/j.smhs.2025.03.001'],
+  kinoshita2026: ['Kinoshita m.fl. 2026', 'https://doi.org/10.1249/MSS.0000000000003957'],
+  larsen2024: ['Larsen m.fl. 2024', 'https://pubmed.ncbi.nlm.nih.gov/39699974/'],
+  kubo2019: ['Kubo m.fl. 2019', 'https://doi.org/10.1007/s00421-019-04181-y'],
+  plotkin2023: ['Plotkin m.fl. 2023', 'https://doi.org/10.3389/fphys.2023.1279170'],
+  maeo2021: ['Maeo m.fl. 2021', 'https://doi.org/10.1249/MSS.0000000000002523'],
+  kinoshita2023: ['Kinoshita m.fl. 2023', 'https://doi.org/10.3389/fphys.2023.1272106'],
+  kassiano2023: ['Kassiano m.fl. 2023', 'https://pubmed.ncbi.nlm.nih.gov/37015016/'],
+  schoenfeld2017: ['Schoenfeld m.fl. 2017 (volym)', 'https://pubmed.ncbi.nlm.nih.gov/27433992/'],
+  pelland2024: ['Pelland m.fl. 2024', 'https://sportrxiv.org/index.php/server/preprint/view/460'],
+  robinson2024: ['Robinson m.fl. 2024', 'https://rke.abertay.ac.uk/en/publications/exploring-the-dose-response-relationship-between-estimated-resist/'],
+  load2017: ['Schoenfeld m.fl. 2017 (belastning)', 'https://pubmed.ncbi.nlm.nih.gov/28834797/']
+};
+
+const EVIDENCE = {
+  3: ['●●●', 'Starkt stöd', 'Flera studier pekar åt samma håll, eller ett välgjort MRI-försök med stor och tydlig skillnad.'],
+  2: ['●●○', 'Visst stöd', 'En eller ett par studier, ofta små eller på otränade.'],
+  1: ['●○○', 'Beprövad praxis', 'Inga direkta jämförelser. Bygger på hur muskeln arbetar och lång erfarenhet.']
+};
+
+// name: förslag på namn om den läggs till, match: känner igen liknande övning du redan har,
+// hint: visas om du redan kör en liknande övning
+const GUIDE = {
+  brost: {
+    about: 'Stora bröstmuskeln har en övre del mot nyckelbenet och en större mittre/nedre del. Pressar på lutande bänk träffar den övre delen bättre.',
+    ex: [
+      { name: 'Lutande bänkpress', level: 2, sets: 3, reps: '6–10', match: /(incline|lutande).*(press)/,
+        why: 'I en studie växte övre bröstet mer med lutande än med plan bänkpress, medan mitten och nedre delen växte lika mycket.',
+        tip: 'Ca 30–45° lutning. Sänk vikten kontrollerat ända ned mot bröstet.', src: ['chaves2020'] },
+      { name: 'Bänkpress', level: 2, sets: 3, reps: '6–10', match: /^(?!.*(incline|lutande)).*(bänkpress|bench|bröstpress|chest press)/,
+        why: 'Tränar hela bröstet tungt och växte mitten och nedre delen lika bra som lutande press.',
+        tip: 'Kombinera gärna med en lutande press för hela muskeln.', src: ['chaves2020'] },
+      { name: 'Cable flyes', level: 1, sets: 3, reps: '10–15', match: /^(?!.*rear).*(fly|crossover|pec deck)/,
+        why: 'Isolerar bröstet och belastar det i utsträckt läge, där forskningen generellt ser mer tillväxt.',
+        tip: 'Låt armarna gå ut brett tills du känner sträckning i bröstet.', src: ['wolf2025'] },
+      { name: 'Dips', level: 1, sets: 3, reps: '6–12', match: /dips/,
+        why: 'Tränar bröst och triceps samtidigt med kroppsvikten.',
+        tip: 'Luta överkroppen framåt för mer bröst.', src: [] }
+    ]
+  },
+  rygg: {
+    about: 'Latissimus ger bredd och övre ryggen ger tjocklek. Det finns nästan inga studier som jämför ryggövningar direkt, så här bygger rådet på hur musklerna arbetar.',
+    ex: [
+      { name: 'Lat pulldown', level: 1, sets: 3, reps: '8–12', match: /pulldown|latsdrag|chins|pull-?up/,
+        why: 'Drar armarna från helt utsträckt läge ovanför huvudet, där latissimus är som längst.',
+        tip: 'Låt armarna sträckas ut helt i toppen av varje rep.', src: ['wolf2025'] },
+      { name: 'Sittande kabelrodd', level: 1, sets: 3, reps: '8–12', match: /rodd|row/,
+        why: 'Tränar övre ryggen och latissimus.',
+        tip: 'Låt skulderbladen glida fram i början av rörelsen och dra ihop dem i slutet.', src: [] },
+      { name: 'Pullover i kabel', level: 1, sets: 3, reps: '10–15', match: /pullover/,
+        why: 'Isolerar latissimus utan att biceps tröttnar först.',
+        tip: 'Raka armar, dra från ovanför huvudet ned mot låren.', src: [] }
+    ]
+  },
+  'axel-fram': {
+    about: 'Främre axeln tränas redan mycket av alla bröstpressar. Därför behöver de flesta få extra set här, och riktmärket 10–20 set gäller inte riktigt.',
+    ex: [
+      { name: 'Axelpress med hantlar', level: 1, sets: 3, reps: '6–10', match: /axelpress|shoulder press|militärpress|overhead press|arnold/,
+        why: 'Den vanligaste övningen för främre axeln och tränar även triceps.',
+        tip: 'Sänk hantlarna ända ned till axelhöjd.', src: [] }
+    ]
+  },
+  'axel-sida': {
+    about: 'Sidan av axeln ger bredare axlar och tränas nästan bara av sidolyft, så den behöver egna set.',
+    ex: [
+      { name: 'Lateral raises', level: 2, sets: 3, reps: '12–20', match: /lateral|sidolyft|side raise/,
+        why: 'Hantel och kabel gav lika stor tillväxt i ett försök på vana lyftare. Välj det du gillar och kan köra kontrollerat.',
+        tip: 'Lyft ut åt sidan till axelhöjd, inte högre. Gå nära failure.', src: ['larsen2025'] }
+    ]
+  },
+  'axel-bak': {
+    about: 'Bakre axeln får en del jobb från rodd, men isolerade övningar gör det lättare att nå tillräckligt många set.',
+    ex: [
+      { name: 'Rear delt fly', level: 1, sets: 3, reps: '12–20', match: /rear delt|reverse fly|bakre axl/,
+        why: 'Isolerar bakre axeln, i pec deck-maskin eller med kabel.', tip: 'Tänk att du för armarna brett bakåt, inte att du drar ihop skulderbladen.', src: [] },
+      { name: 'Face pulls', level: 1, sets: 3, reps: '12–15', match: /face ?pull/,
+        why: 'Tränar bakre axeln och övre ryggen samtidigt.', tip: 'Dra repet mot ansiktet med armbågarna högt.', src: [] }
+    ]
+  },
+  biceps: {
+    about: 'Biceps växer olika mycket i olika delar beroende på övning. Två studier visar att preacher curl och lutande curl kompletterar varandra.',
+    ex: [
+      { name: 'Preacher curl', level: 2, sets: 3, reps: '8–12', match: /preacher|scott/,
+        why: 'Tyngst när armen är utsträckt. Gav mer tillväxt nära armbågen än lutande curl i en studie med 63 deltagare.',
+        tip: 'Sänk vikten ända ned tills armen är nästan rak.', src: ['curl2025', 'pedrosa2023', 'zabaleta2023'] },
+      { name: 'Lutande hantelcurl', level: 2, sets: 3, reps: '8–12', match: /(incline|lutande).*curl/,
+        why: 'Armen bakom kroppen sträcker biceps vid axeln. Gav mer tillväxt i övre delen än preacher curl.',
+        tip: 'Kör den som komplement till preacher curl för hela muskeln.', src: ['curl2025'] },
+      { name: 'Hammer curls', level: 1, sets: 3, reps: '10–12', match: /hammer/,
+        why: 'Neutralt grepp tränar även brachialis och underarmen.', tip: 'Håll armbågarna stilla vid sidan.', src: [] }
+    ]
+  },
+  triceps: {
+    about: 'Långa huvudet är den största delen av triceps. Det går över axelleden och sträcks mest när armen är ovanför huvudet.',
+    ex: [
+      { name: 'Overhead triceps extension', level: 2, sets: 3, reps: '10–12', match: /overhead (triceps|ext)|över huvudet|fransk|french/,
+        why: 'I ett MRI-försök växte triceps ca 40 % mer med armen ovanför huvudet än med pushdown. Ett mindre försök såg ingen skillnad, så stödet är bra men inte säkert.',
+        tip: 'Sänk långt bakom huvudet så att du känner sträckningen.', src: ['maeo2022', 'wolf2025'] },
+      { name: 'Triceps pushdown', level: 1, sets: 3, reps: '10–12', match: /pushdown/,
+        why: 'Bra komplement, men låt den inte stå för alla triceps-set.', tip: 'Håll armbågarna stilla mot sidan.', src: ['maeo2022'] }
+    ]
+  },
+  framsida: {
+    about: 'Framsida lår är fyra muskler. Rectus femoris går över höften och växer nästan bara av benspark. Knäböj och benpress tränar främst de tre andra.',
+    ex: [
+      { name: 'Leg extensions', level: 3, sets: 3, reps: '10–15', match: /leg extension|benspark|knäextension/,
+        why: 'Rectus femoris växte 13 % med benspark men bara 1 % med benpress i ett MRI-försök. Med ryggstödet bakåtlutat växte den ännu mer.',
+        tip: 'Luta ryggstödet bakåt om maskinen går att ställa.', src: ['kinoshita2026', 'larsen2024', 'kubo2019'] },
+      { name: 'Knäböj', level: 2, sets: 3, reps: '6–10', match: /knäböj|squat/,
+        why: 'Tränar lår, säte och insida lår. Djupa och halva knäböj gav lika mycket lårtillväxt, men djupa gav mer säte.',
+        tip: 'Gå djupt, minst till parallellt.', src: ['kubo2019', 'plotkin2023'] },
+      { name: 'Benpress', level: 2, sets: 3, reps: '8–12', match: /benpress|leg press/,
+        why: 'Lika bra som benspark för de tre stora lårmusklerna och tränar dessutom säte och insida lår.',
+        tip: 'Sänk djupt utan att svanken lyfter från dynan.', src: ['kinoshita2026'] }
+    ]
+  },
+  baksida: {
+    about: 'Knäböj och benpress ger mycket lite tillväxt i baksida lår, så de behöver egna övningar.',
+    ex: [
+      { name: 'Sittande lårcurl', level: 3, sets: 3, reps: '10–12', match: /lårcurl|leg curl|hamstring curl/,
+        hint: 'Kör den sittande om gymmet har en sådan maskin.',
+        why: 'MRI-försök: baksida lår växte 14 % med sittande lårcurl mot 9 % liggande. Sittande sträcker musklerna mer vid höften.',
+        tip: 'Luta överkroppen lite framåt för ännu mer sträckning.', src: ['maeo2021', 'wolf2025'] },
+      { name: 'Rumänska marklyft', level: 1, sets: 3, reps: '8–10', match: /rumänsk|rdl|stiff/,
+        why: 'Höftfällning med nästan raka ben belastar baksida lår och säte i utsträckt läge. Vanliga marklyft tränar mer rygg och säte.',
+        tip: 'Skjut höften bakåt tills du känner sträckning, rak rygg.', src: [] }
+    ]
+  },
+  sate: {
+    about: 'Stora sätesmuskeln växer bra av djupa knäböj, hip thrust och benpress.',
+    ex: [
+      { name: 'Djupa knäböj', level: 3, sets: 3, reps: '6–10', match: /knäböj|squat/,
+        why: 'Djupa knäböj gav tre gånger så mycket sätestillväxt som halva (6,7 % mot 2,2 %), och lika mycket som hip thrust.',
+        tip: 'Gå djupt, minst till parallellt.', src: ['kubo2019', 'plotkin2023'] },
+      { name: 'Hip thrust', level: 2, sets: 3, reps: '8–12', match: /hip thrust|höftlyft/,
+        why: 'Lika bra för sätet som knäböj, men tränar låren mindre. Bra om knäna eller ryggen inte gillar knäböj.',
+        tip: 'Pausa en sekund i toppen.', src: ['plotkin2023'] },
+      { name: 'Benpress', level: 2, sets: 3, reps: '8–12', match: /benpress|leg press/,
+        why: 'Sätet växte 15 % med benpress i ett MRI-försök.', tip: 'Fötterna lite högre upp på plattan ger mer säte.', src: ['kinoshita2026'] },
+      { name: 'Abduktormaskin', level: 1, sets: 3, reps: '12–15', match: /abduk/,
+        why: 'Tränar sätets sidodel (gluteus medius).', tip: 'Luta dig gärna lite framåt.', src: [] }
+    ]
+  },
+  vader: {
+    about: 'Vaden består av gastrocnemius (den synliga) och soleus under. Gastrocnemius går över knät och tränas nästan bara med raka ben.',
+    ex: [
+      { name: 'Stående vadpress', level: 3, sets: 4, reps: '10–15', match: /^(?!.*(sittande|seated)).*(vad|calf)/,
+        hint: 'Håll benen raka – böjda knän tränar nästan bara soleus.',
+        why: 'Med raka ben växte gastrocnemius 9–12 %, sittande bara ca 1 %. Delrörelser i sträckt läge gav mer tillväxt än hela rörelsen i en annan studie.',
+        tip: 'Fokusera på den nedre, sträckta delen och pausa i botten.', src: ['kinoshita2023', 'kassiano2023'] },
+      { name: 'Sittande vadpress', level: 2, sets: 3, reps: '12–15', match: /(sittande|seated).*(vad|calf)/,
+        why: 'Tränar främst soleus. Ett komplement, inte en ersättning för stående.', tip: 'Pausa i botten.', src: ['kinoshita2023'] }
+    ]
+  },
+  mage: {
+    about: 'Magmusklerna växer som andra muskler när de belastas tungt nog. Det finns få studier som jämför övningar.',
+    ex: [
+      { name: 'Crunch i maskin', level: 1, sets: 3, reps: '10–15', match: /crunch/,
+        why: 'Går att belasta och öka stegvis precis som andra övningar.', tip: 'Rulla ihop ryggen, dra inte med armarna.', src: [] },
+      { name: 'Hängande benlyft', level: 1, sets: 3, reps: '8–15', match: /benlyft|leg raise/,
+        why: 'Tränar nedre delen av magen och höftböjarna.', tip: 'Rulla bäckenet uppåt i toppen.', src: [] }
+    ]
+  }
+};
+
+const PRINCIPLES = [
+  ['Tillräckligt många set', 'Fler set per vecka ger mer tillväxt, men varje extra set ger lite mindre. Riktmärke: 10–20 set per muskel och vecka.', ['schoenfeld2017', 'pelland2024']],
+  ['Nära failure', 'Sluta 0–5 reps från att inte orka mer. Ju närmare, desto mer tillväxt i genomsnitt.', ['robinson2024']],
+  ['Reps spelar mindre roll', 'Både tunga set (6–10 reps) och lätta (15–30 reps) bygger muskler om du går nära failure.', ['load2017']],
+  ['Sträckt läge', 'Använd hela rörelsen och betona läget där muskeln är som längst. Det ger oftast mer tillväxt.', ['wolf2025']]
+];
+
+const srcLinks = (ids) => ids.map((id) => `<a href="${esc(SOURCES[id][1])}" target="_blank" rel="noopener">${esc(SOURCES[id][0])}</a>`).join(', ');
+const evBadge = (level) => `<span class="ev ev${level}" title="${esc(EVIDENCE[level][2])}"><span aria-hidden="true">${EVIDENCE[level][0]}</span> ${EVIDENCE[level][1]}</span>`;
+
+// Set per vecka och muskel: snitt av loggade pass (senaste 4 veckorna), annars det som är planerat
+function muscleVolume() {
+  const now = Date.now();
+  const finished = finishedWorkouts();
+  const per = new Map();
+  const add = (id, n) => per.set(id, (per.get(id) || 0) + n);
+  const since = now - 28 * DAY_MS;
+  const recent = finished.filter((w) => w.startedAt >= since);
+  let basis;
+  if (recent.length) {
+    const first = finished[finished.length - 1].startedAt;
+    const days = Math.min(28, Math.max(7, (now - Math.max(first, since)) / DAY_MS));
+    for (const w of recent) for (const e of w.exercises) add(e.exerciseId, doneSets(e).length / (days / 7));
+    // Övningar i passen som inte körts på sistone syns också (med 0 set)
+    for (const t of state.templates) for (const it of t.items) add(it.exerciseId, 0);
+    basis = days >= 27 ? 'Snitt av dina pass senaste 4 veckorna' : 'Snitt av dina pass hittills';
+  } else {
+    const tpls = sortedTemplates();
+    const factor = tpls.length ? state.settings.weeklyGoal / tpls.length : 0;
+    for (const t of tpls) for (const it of t.items) add(it.exerciseId, it.sets * factor);
+    basis = `Planerat i dina pass (${plural(state.settings.weeklyGoal, 'pass', 'pass')} i veckan)`;
+  }
+  const sets = Object.fromEntries(MUSCLE_IDS.map((id) => [id, 0]));
+  const byMuscle = Object.fromEntries(MUSCLE_IDS.map((id) => [id, []]));
+  const unknown = [];
+  for (const [id, n] of per) {
+    const ex = exById(id);
+    const ms = musclesOf(ex).filter((m) => m in sets);
+    if (!ms.length && ex && !ex.archived) unknown.push(ex);
+    for (const m of ms) { sets[m] += n; byMuscle[m].push({ ex, n }); }
+  }
+  return { sets, byMuscle, unknown, basis, empty: per.size === 0 };
+}
+
+const fmtSets = (n) => (n > 0 && n < 1 ? '<1' : fmtInt(n));
+const mineNote = (basis) => (/^Snitt/.test(basis) ? 'Set per vecka i snitt enligt det du loggat.' : 'Set per vecka enligt dina pass.');
+
+function meterRow(m, n) {
+  const pct = (v) => Math.min(100, (v / METER_MAX) * 100);
+  const low = n < SET_TARGET[0];
+  return `
+    <a class="meter-row" href="#/guide/${m.id}">
+      <span class="m-name">${esc(m.name)}</span>
+      <span class="m-track" aria-hidden="true">
+        <span class="m-zone" style="left:${pct(SET_TARGET[0])}%;width:${pct(SET_TARGET[1]) - pct(SET_TARGET[0])}%"></span>
+        <span class="m-fill" style="width:${pct(n)}%"></span>
+      </span>
+      <span class="m-val"><b>${fmtSets(n)}</b> set${low ? '<small>under 10</small>' : n > SET_TARGET[1] ? '<small>över 20</small>' : ''}</span>
+      <span class="chevron" aria-hidden="true">›</span>
+    </a>`;
+}
+
+function viewGuide(el) {
+  const v = muscleVolume();
+  el.innerHTML = `
+    <header class="page-head"><h1>Pass</h1></header>
+    ${passTabs('guide')}
+    <section class="card guide-intro">
+      <h2>Övningsguide</h2>
+      <p>Vilka övningar ger mest muskeltillväxt? Här är vad studierna säger, muskel för muskel. Tryck på en muskel för de bästa övningarna.</p>
+      <div class="ev-legend">${[3, 2, 1].map((l) => evBadge(l)).join('')}</div>
+      <p class="muted small">Forskningen jämför sällan övningar direkt. Där studier saknas står det ”Beprövad praxis”.</p>
+    </section>
+    <section class="card">
+      <h2>Set per vecka och muskel</h2>
+      <p class="chart-sub">${esc(v.basis)}. Det ljusare fältet är riktmärket 10–20 set.</p>
+      ${v.empty ? '<p class="muted">Lägg in övningar i dina pass eller logga ett pass, så räknas seten här.</p>' : ''}
+      <div class="meter-list">${MUSCLES.map((m) => meterRow(m, v.sets[m.id])).join('')}</div>
+      ${v.unknown.length ? `<p class="muted small">Utan muskelgrupp: ${esc(v.unknown.map((e) => e.name).join(', '))}. <a href="#/ovningar">Ange under Övningar</a>.</p>` : ''}
+    </section>
+    <section class="card principles">
+      <h2>Det viktigaste för att växa</h2>
+      <ol>
+        ${PRINCIPLES.map(([t, d, s]) => `<li><b>${esc(t)}.</b> ${esc(d)} <span class="src">${srcLinks(s)}</span></li>`).join('')}
+      </ol>
+    </section>`;
+}
+
+// Övningar du redan har som liknar en guide-övning
+function guideMatches(g) {
+  return activeExercises().filter((e) => g.match.test(lower(e.name)));
+}
+
+function viewGuideMuscle(el, id) {
+  const m = MUSCLES.find((x) => x.id === id);
+  const g = GUIDE[id];
+  const v = muscleVolume();
+  const n = v.sets[id];
+  const mine = v.byMuscle[id].filter((x) => x.ex && (x.n > 0 || !x.ex.archived)).sort((a, b) => b.n - a.n);
+  const inTpl = new Set(state.templates.flatMap((t) => t.items.flatMap((it) => [it.exerciseId, ...(it.alternates || [])])));
+  el.innerHTML = `
+    <header class="topbar">
+      <a class="icon-btn" href="#/guide" aria-label="Tillbaka">‹</a>
+      <div class="topbar-title"><div class="title">${esc(m.name)}</div><div class="sub">${fmtSets(n)} set per vecka · riktmärke 10–20</div></div>
+    </header>
+    <section class="card"><p class="about">${esc(g.about)}</p></section>
+    <section class="card">
+      <h2>Dina övningar</h2>
+      <p class="muted small" style="margin:-4px 0 6px">${mineNote(v.basis)}</p>
+      ${mine.length ? `<div class="mine-list">${mine.map((x) => `<div class="mine-row"><span>${esc(x.ex.name)}</span><b>${fmtSets(x.n)} set/v</b></div>`).join('')}</div>`
+        : '<p class="muted">Inga övningar för den här muskeln i dina pass än.</p>'}
+      ${n < SET_TARGET[0] ? `<p class="hint">💡 Under 10 set i veckan. Fler set ger oftast mer tillväxt – lägg till ett par set eller en övning nedan.</p>` : ''}
+    </section>
+    <h2 class="section-title">Bästa övningarna</h2>
+    ${g.ex.map((x, i) => {
+      const have = guideMatches(x).filter((e) => inTpl.has(e.id));
+      return `
+      <section class="card guide-ex">
+        <div class="ge-top"><h3>${esc(x.name)}</h3>${evBadge(x.level)}</div>
+        <p>${esc(x.why)}</p>
+        <p class="ge-tip">💡 ${esc(x.tip)}</p>
+        ${x.src.length ? `<p class="src">Källa: ${srcLinks(x.src)}</p>` : ''}
+        <div class="ge-foot">
+          ${have.length
+            ? `<span class="ge-have">✓ Finns i dina pass: ${esc(have.map((e) => e.name).join(', '))}</span>${x.hint ? `<span class="ge-hint">${esc(x.hint)}</span>` : ''}`
+            : `<button class="btn btn-secondary btn-sm" data-action="guide-add" data-m="${esc(id)}" data-i="${i}">+ Lägg till i pass</button><span class="ge-plan">${x.sets} × ${esc(x.reps)}</span>`}
+        </div>
+      </section>`;
+    }).join('')}`;
+}
+
+// Bocka i vilka muskler en övning tränar
+function musclesSheet(ex) {
+  const cur = musclesOf(ex);
+  const promise = openSheet(`
+    <form class="sheet-form muscle-form" novalidate>
+      <h2 class="sheet-title">Muskelgrupper</h2>
+      <p class="muted small" style="margin:-6px 2px 8px">${esc(ex.name)} – används för att räkna set per muskel i övningsguiden.</p>
+      <div class="muscle-grid">
+        ${MUSCLES.map((m) => `<label class="check-line"><input type="checkbox" name="m" value="${m.id}"${cur.includes(m.id) ? ' checked' : ''}> ${esc(m.name)}</label>`).join('')}
+      </div>
+      <div class="sheet-actions">
+        <button type="button" class="btn btn-secondary" data-sheet-value="auto">Automatiskt</button>
+        <button type="submit" class="btn btn-primary">Spara</button>
+      </div>
+    </form>`, { top: true });
+  const form = sheetEl.querySelector('form');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    closeSheet({ muscles: [...form.querySelectorAll('input[name="m"]:checked')].map((x) => x.value) });
+  });
+  return promise.then((r) => {
+    if (!r) return false;
+    if (r === 'auto') delete ex.muscles;
+    else ex.muscles = r.muscles;
+    putRec('exercises', ex);
+    toast(r === 'auto' ? 'Muskelgrupperna gissas från namnet' : 'Muskelgrupperna är sparade');
+    return true;
+  });
+}
+
+/* =================================================================
    Vy: Pass (mallar) och Övningar
    ================================================================= */
 
@@ -2949,7 +3348,7 @@ function segmented(items, active) {
   return `<div class="segmented">${items.map(([key, label, href]) => `<a href="${href}" class="${key === active ? 'active' : ''}">${label}</a>`).join('')}</div>`;
 }
 
-const passTabs = (active) => segmented([['pass', 'Pass', '#/pass'], ['ovningar', 'Övningar', '#/ovningar']], active);
+const passTabs = (active) => segmented([['pass', 'Pass', '#/pass'], ['ovningar', 'Övningar', '#/ovningar'], ['guide', 'Guide', '#/guide']], active);
 
 function viewTemplates(el) {
   const tpls = sortedTemplates();
@@ -3030,13 +3429,13 @@ function viewExercises(el) {
   el.innerHTML = `
     <header class="page-head"><h1>Pass</h1></header>
     ${passTabs('ovningar')}
-    ${list.length ? '<p class="muted small" style="margin:-4px 4px 10px">Tryck på en övning för att byta namn eller ta bort den.</p>' : '<div class="empty"><p>Inga övningar än.</p></div>'}
+    ${list.length ? '<p class="muted small" style="margin:-4px 4px 10px">Tryck på en övning för att byta namn, ändra muskelgrupp eller ta bort den.</p>' : '<div class="empty"><p>Inga övningar än.</p></div>'}
     <div class="list-plain">
       ${list.map((e) => `
         <button class="card row-card" data-action="edit-exercise" data-id="${esc(e.id)}">
           <div class="row-main">
             <div class="row-title">${esc(e.name)}</div>
-            <div class="row-sub">${counts.get(e.id) ? 'Loggad ' + plural(counts.get(e.id), 'gång', 'gånger') : 'Inte loggad än'}</div>
+            <div class="row-sub">${counts.get(e.id) ? 'Loggad ' + plural(counts.get(e.id), 'gång', 'gånger') : 'Inte loggad än'} · ${esc(musclesOf(e).map(muscleName).join(', ') || 'ingen muskelgrupp')}</div>
           </div>
           <span class="chevron" aria-hidden="true">✎</span>
         </button>`).join('')}
@@ -4452,10 +4851,15 @@ const actions = {
       title: 'Byt namn på övningen',
       value: ex.name,
       hint: 'Namnet ändras överallt, även i historiken.',
-      extra: '<button type="button" class="btn btn-ghost-danger btn-block" data-sheet-value="delete">Ta bort övningen</button>'
+      extra: `<button type="button" class="btn btn-secondary btn-block" data-sheet-value="muscles">💪 Muskelgrupper: ${esc(musclesOf(ex).map(muscleName).join(', ') || 'inga')}</button>
+        <button type="button" class="btn btn-ghost-danger btn-block" data-sheet-value="delete">Ta bort övningen</button>`
     });
     if (r === 'delete') {
       await deleteExercise(ex);
+      return;
+    }
+    if (r === 'muscles') {
+      if (await musclesSheet(ex)) rerender();
       return;
     }
     if (!r || !r.value || r.value === ex.name) return;
@@ -4468,6 +4872,38 @@ const actions = {
     putRec('exercises', ex);
     rerender();
     toast('Namnet är ändrat');
+  },
+
+  // Övningsguide
+  'guide-add': async (el) => {
+    const muscle = el.dataset.m;
+    const g = GUIDE[muscle] && GUIDE[muscle].ex[Number(el.dataset.i)];
+    if (!g) return;
+    const tpls = sortedTemplates();
+    if (!tpls.length) {
+      toast('Skapa ett pass först under Pass', 'error');
+      return;
+    }
+    const v = await actionSheet(`Lägg till ${g.name} i…`, tpls.map((t) => ({ label: t.name, value: t.id })));
+    const t = v && state.templates.find((x) => x.id === v);
+    if (!t) return;
+    let ex = guideMatches(g)[0];
+    if (!ex) {
+      ex = createExercise(g.name);
+      if (!musclesOf(ex).includes(muscle)) {
+        ex.muscles = [...musclesOf(ex), muscle];
+        putRec('exercises', ex);
+      }
+    }
+    if (t.items.some((it) => it.exerciseId === ex.id || (it.alternates || []).includes(ex.id))) {
+      toast(`${ex.name} finns redan i ${t.name}`);
+      return;
+    }
+    t.items.push({ exerciseId: ex.id, sets: g.sets, reps: g.reps, alternates: [] });
+    putRec('templates', t);
+    markOnboarded();
+    rerender();
+    toast(`${ex.name} är tillagd i ${t.name} (${g.sets} × ${g.reps})`);
   },
 
   // Progress
